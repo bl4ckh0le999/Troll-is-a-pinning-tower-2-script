@@ -16,7 +16,7 @@ local PADS_FROM = Vector3.new(-77, 143, -63)
 local PADS_TO = Vector3.new(-77, 143, -15)
 local STAIRS_FROM = Vector3.new(-54, 293, 11)
 local STAIRS_TO = Vector3.new(-70, 285, 12)
-local STAIRS_EXTRA = Vector3.new(-70, 274, 34)
+local STAIRS_EXTRA = Vector3.new(-70, 268, 37)
 
 local TOUCH_FRAMES = 0 -- extra physics frames held at each touch point (0 = instant, uses firetouchinterest)
 local TOUCH_SINK = 0.3 -- studs pushed down so your feet really touch the part
@@ -25,9 +25,10 @@ local UNJAIL_HEIGHT = 15 -- studs (raise it if you drop back into the cage)
 local FLY_SPEED = 60
 local FLASHBACK_DELAY = 0.1 -- seconds after respawning before Flashback teleports back
 local NOTIFY_LIFETIME = 5 -- seconds a notification stays on screen
+local TRIGGER_ALL_INTERVAL = 0.25 -- seconds between Trigger All loop cycles
 
-local CREDIT_TEXT = "Press K to hide/show GUI - Made by bl4ckh0le"
-local ANTI_PUSH_WARNING = "Fly won't work if this is activated, disactivate to fly again"
+local CREDIT_TEXT = "Press K to show/hide the GUI - Made by bl4ckh0le"
+local ANTI_PUSH_WARNING = "Anti-Slap / Anti-Push is enabled. It turns off automatically when you teleport or fly."
 
 local WORKSPACE_FOLDER = "TT2"
 local SETTINGS_FILE = WORKSPACE_FOLDER .. "/settings.json"
@@ -35,17 +36,21 @@ local THAW_FILE = WORKSPACE_FOLDER .. "/thaw.json"
 local AUTOEXEC_FOLDER = "autoexec"
 local AUTOEXEC_FILE = AUTOEXEC_FOLDER .. "/TT2_autoload.lua"
 
-local WIDTH, HEIGHT, HEADER = 340, 420, 44
+local WIDTH, HEIGHT, HEADER = 360, 448, 52
 
 local COLORS = {
-	background = Color3.fromRGB(20, 21, 28),
-	panel = Color3.fromRGB(32, 34, 45),
-	hover = Color3.fromRGB(46, 49, 64),
-	accent = Color3.fromRGB(124, 92, 255),
-	text = Color3.fromRGB(238, 239, 245),
-	muted = Color3.fromRGB(150, 154, 172),
-	danger = Color3.fromRGB(231, 76, 96),
-	off = Color3.fromRGB(78, 81, 100),
+	background = Color3.fromRGB(13, 15, 23),
+	backgroundBottom = Color3.fromRGB(20, 24, 38),
+	panel = Color3.fromRGB(26, 30, 46),
+	panelAlt = Color3.fromRGB(34, 39, 58),
+	hover = Color3.fromRGB(46, 52, 78),
+	accent = Color3.fromRGB(139, 108, 255),
+	accentBlue = Color3.fromRGB(86, 166, 255),
+	text = Color3.fromRGB(244, 246, 252),
+	muted = Color3.fromRGB(148, 156, 178),
+	danger = Color3.fromRGB(255, 92, 119),
+	off = Color3.fromRGB(61, 68, 92),
+	stroke = Color3.fromRGB(62, 70, 102),
 }
 
 --------------------------------------------------------------------------------
@@ -193,6 +198,7 @@ local ghosted = {}
 local holdPosition = nil
 local jumpUntil = 0
 local flashbackEnabled = savedSettings.flashback == true
+local triggerAllEnabled = savedSettings.triggerAll == true
 local flashbackCFrame = nil
 local flashbackPending = false
 local toastContainer -- stacked notification holder (created with the GUI)
@@ -213,6 +219,7 @@ local function saveSettings()
 		noclip = noclip,
 		antiPush = antiPush,
 		flashback = flashbackEnabled,
+		triggerAll = triggerAllEnabled,
 	}
 	local ok, encoded = pcall(function()
 		return HttpService:JSONEncode(data)
@@ -398,9 +405,9 @@ local function connect(signal, callback)
 	return connection
 end
 
--- Styled toast notification: fades in, stays for 5 seconds, fades out
+-- Modern toast notification: fades in, stays for 5 seconds, fades out
 local function notify(message)
-	if not toastContainer then
+	if not toastContainer or not toastContainer.Parent then
 		return
 	end
 	toastOrder = toastOrder + 1
@@ -410,31 +417,64 @@ local function notify(message)
 	toast.LayoutOrder = toastOrder
 	toast.Size = UDim2.new(1, 0, 0, 0)
 	toast.AutomaticSize = Enum.AutomaticSize.Y
-	toast.BackgroundColor3 = COLORS.panel
+	toast.BackgroundColor3 = Color3.fromRGB(255, 255, 255) -- white so the gradient colors stay accurate
 	toast.BackgroundTransparency = 1
 	toast.BorderSizePixel = 0
 	toast.Parent = toastContainer
 
 	local toastCorner = Instance.new("UICorner")
-	toastCorner.CornerRadius = UDim.new(0, 10)
+	toastCorner.CornerRadius = UDim.new(0, 16)
 	toastCorner.Parent = toast
+
+	local toastGradient = Instance.new("UIGradient")
+	toastGradient.Color = ColorSequence.new(COLORS.panel, COLORS.panelAlt)
+	toastGradient.Rotation = 0
+	toastGradient.Parent = toast
 
 	local stroke = Instance.new("UIStroke")
 	stroke.Color = COLORS.accent
 	stroke.Transparency = 1
+	stroke.Thickness = 1.2
 	stroke.Parent = toast
 
 	local padding = Instance.new("UIPadding")
-	padding.PaddingTop = UDim.new(0, 9)
-	padding.PaddingBottom = UDim.new(0, 9)
-	padding.PaddingLeft = UDim.new(0, 12)
-	padding.PaddingRight = UDim.new(0, 12)
+	padding.PaddingTop = UDim.new(0, 11)
+	padding.PaddingBottom = UDim.new(0, 11)
 	padding.Parent = toast
 
+	local icon = Instance.new("Frame")
+	icon.Name = "Icon"
+	icon.Position = UDim2.fromOffset(14, 0)
+	icon.Size = UDim2.fromOffset(24, 24)
+	icon.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	icon.BackgroundTransparency = 1
+	icon.BorderSizePixel = 0
+	icon.Parent = toast
+
+	local iconCorner = Instance.new("UICorner")
+	iconCorner.CornerRadius = UDim.new(0, 8)
+	iconCorner.Parent = icon
+
+	local iconGradient = Instance.new("UIGradient")
+	iconGradient.Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue)
+	iconGradient.Rotation = 45
+	iconGradient.Parent = icon
+
+	local iconLabel = Instance.new("TextLabel")
+	iconLabel.Size = UDim2.fromScale(1, 1)
+	iconLabel.BackgroundTransparency = 1
+	iconLabel.Font = Enum.Font.GothamBold
+	iconLabel.Text = "!"
+	iconLabel.TextColor3 = COLORS.text
+	iconLabel.TextTransparency = 1
+	iconLabel.TextSize = 13
+	iconLabel.Parent = icon
+
 	local label = Instance.new("TextLabel")
-	label.BackgroundTransparency = 1
-	label.Size = UDim2.new(1, 0, 0, 0)
+	label.Position = UDim2.fromOffset(50, 2)
+	label.Size = UDim2.new(1, -66, 0, 0)
 	label.AutomaticSize = Enum.AutomaticSize.Y
+	label.BackgroundTransparency = 1
 	label.Font = Enum.Font.GothamMedium
 	label.Text = message
 	label.TextColor3 = COLORS.text
@@ -444,20 +484,24 @@ local function notify(message)
 	label.TextXAlignment = Enum.TextXAlignment.Left
 	label.Parent = toast
 
-	local fadeIn = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local fadeIn = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 	TweenService:Create(toast, fadeIn, { BackgroundTransparency = 0 }):Play()
-	TweenService:Create(stroke, fadeIn, { Transparency = 0.45 }):Play()
+	TweenService:Create(stroke, fadeIn, { Transparency = 0.35 }):Play()
+	TweenService:Create(icon, fadeIn, { BackgroundTransparency = 0 }):Play()
+	TweenService:Create(iconLabel, fadeIn, { TextTransparency = 0 }):Play()
 	TweenService:Create(label, fadeIn, { TextTransparency = 0 }):Play()
 
 	task.delay(NOTIFY_LIFETIME, function()
 		if not toast.Parent then
 			return
 		end
-		local fadeOut = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		local fadeOut = TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
 		TweenService:Create(toast, fadeOut, { BackgroundTransparency = 1 }):Play()
 		TweenService:Create(stroke, fadeOut, { Transparency = 1 }):Play()
+		TweenService:Create(icon, fadeOut, { BackgroundTransparency = 1 }):Play()
+		TweenService:Create(iconLabel, fadeOut, { TextTransparency = 1 }):Play()
 		TweenService:Create(label, fadeOut, { TextTransparency = 1 }):Play()
-		task.delay(0.4, function()
+		task.delay(0.35, function()
 			if toast.Parent then
 				toast:Destroy()
 			end
@@ -533,7 +577,7 @@ local touchOverlapParams = OverlapParams.new()
 touchOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
 local TOUCH_BOX = Vector3.new(6, 7, 6)
 
-local function fireTouchesAt(position, character, root)
+local function fireTouchesAt(position, character, root, touched)
 	if type(fireTouchInterest) ~= "function" then
 		return
 	end
@@ -545,7 +589,10 @@ local function fireTouchesAt(position, character, root)
 		return
 	end
 	for _, other in ipairs(overlaps) do
-		if other.CanTouch then
+		if other.CanTouch and (not touched or not touched[other]) then
+			if touched then
+				touched[other] = true -- don't fire the same part twice in one trip
+			end
 			pcall(fireTouchInterest, root, other, 0)
 			pcall(fireTouchInterest, root, other, 1)
 		end
@@ -553,6 +600,7 @@ local function fireTouchesAt(position, character, root)
 end
 
 local hasInstantTouch = type(fireTouchInterest) == "function"
+local canTouchInstantly = TOUCH_FRAMES <= 0 and hasInstantTouch
 
 -- Go somewhere, do something, come straight back.
 local function quickTrip(action)
@@ -563,19 +611,28 @@ local function quickTrip(action)
 	disableAntiPushForMovement()
 	busy = true
 
-	local camera = workspace.CurrentCamera
-	local cameraType = camera.CameraType
-	camera.CameraType = Enum.CameraType.Scriptable -- your own view stays still
+	-- With instant touch the whole trip finishes in this frame, so the camera
+	-- never needs to be frozen. Only freeze it for the frame-by-frame fallback.
+	local camera, cameraType
+	if not canTouchInstantly then
+		camera = workspace.CurrentCamera
+		cameraType = camera.CameraType
+		camera.CameraType = Enum.CameraType.Scriptable -- your own view stays still
+	end
 
 	local home = root.CFrame
 	local velocity = root.AssemblyLinearVelocity
+	local angularVelocity = root.AssemblyAngularVelocity
 	local ok, err = pcall(action, root, home.Rotation, character)
 
 	if root.Parent then
 		place(root, home)
 		root.AssemblyLinearVelocity = velocity
+		root.AssemblyAngularVelocity = angularVelocity
 	end
-	camera.CameraType = cameraType
+	if camera and cameraType then
+		camera.CameraType = cameraType
+	end
 	busy = false
 
 	if not ok then
@@ -589,43 +646,89 @@ end
 
 -- With TOUCH_FRAMES = 0 and firetouchinterest available, the whole trip happens
 -- inside a single frame, so nobody ever sees the character move.
-local function pressTrollButton()
-	quickTrip(function(root, rotation, character)
-		local frames = TOUCH_FRAMES
-		if frames <= 0 and not hasInstantTouch then
-			frames = 3 -- fallback when the executor has no firetouchinterest
-		end
-		if frames <= 0 then
-			place(root, touchCFrame(TROLL_BUTTON, rotation))
-			fireTouchesAt(TROLL_BUTTON, character, root)
-			return
-		end
-		for _ = 1, frames do
-			place(root, touchCFrame(TROLL_BUTTON, rotation))
-			fireTouchesAt(TROLL_BUTTON, character, root)
+local function doTrollButtonTouch(root, rotation, character, touched)
+	local frames = TOUCH_FRAMES
+	if frames <= 0 and not hasInstantTouch then
+		frames = 3 -- fallback when the executor has no firetouchinterest
+	end
+	if frames <= 0 then
+		place(root, touchCFrame(TROLL_BUTTON, rotation))
+		fireTouchesAt(TROLL_BUTTON, character, root, touched)
+		return
+	end
+	for _ = 1, frames do
+		place(root, touchCFrame(TROLL_BUTTON, rotation))
+		fireTouchesAt(TROLL_BUTTON, character, root, touched)
+		RunService.Heartbeat:Wait()
+	end
+end
+
+local function doSlide(root, rotation, character, from, to, finishPosition, touched)
+	local steps = math.max(1, math.ceil((to - from).Magnitude / SLIDE_STEP))
+	local holdFrames = TOUCH_FRAMES > 0 or not hasInstantTouch
+	for i = 0, steps do
+		local point = from:Lerp(to, i / steps)
+		place(root, touchCFrame(point, rotation))
+		fireTouchesAt(point, character, root, touched)
+		if holdFrames then
 			RunService.Heartbeat:Wait()
 		end
+	end
+	if finishPosition then
+		place(root, touchCFrame(finishPosition, rotation))
+		fireTouchesAt(finishPosition, character, root, touched)
+		if holdFrames then
+			RunService.Heartbeat:Wait()
+		end
+	end
+end
+
+local function pressTrollButton()
+	quickTrip(function(root, rotation, character)
+		doTrollButtonTouch(root, rotation, character, {})
 	end)
 end
 
-local function slide(from, to, finishPosition)
+local function fadePads()
 	quickTrip(function(root, rotation, character)
-		local steps = math.max(1, math.ceil((to - from).Magnitude / SLIDE_STEP))
-		local holdFrames = TOUCH_FRAMES > 0 or not hasInstantTouch
-		for i = 0, steps do
-			local point = from:Lerp(to, i / steps)
-			place(root, touchCFrame(point, rotation))
-			fireTouchesAt(point, character, root)
-			if holdFrames then
-				RunService.Heartbeat:Wait()
+		doSlide(root, rotation, character, PADS_FROM, PADS_TO, nil, {})
+	end)
+end
+
+local function fadeStairs()
+	if not STAIRS_TO then
+		notify("STAIRS_TO is not set. Add it at the top of the script first.")
+		return
+	end
+	quickTrip(function(root, rotation, character)
+		doSlide(root, rotation, character, STAIRS_FROM, STAIRS_TO, STAIRS_EXTRA, {})
+	end)
+end
+
+local function triggerAllCycle()
+	quickTrip(function(root, rotation, character)
+		local touched = {}
+		doTrollButtonTouch(root, rotation, character, touched)
+		doSlide(root, rotation, character, PADS_FROM, PADS_TO, nil, touched)
+		doSlide(root, rotation, character, STAIRS_FROM, STAIRS_TO, STAIRS_EXTRA, touched)
+	end)
+end
+
+local triggerAllToken = 0
+local function setTriggerAll(on)
+	triggerAllEnabled = on == true
+	triggerAllToken = triggerAllToken + 1
+	local token = triggerAllToken
+	if not triggerAllEnabled then
+		return
+	end
+	task.spawn(function()
+		while triggerAllEnabled and token == triggerAllToken do
+			local _, humanoid, root = getCharacter()
+			if root and humanoid and not humanoid.SeatPart and not busy and not flying then
+				triggerAllCycle()
 			end
-		end
-		if finishPosition then
-			place(root, touchCFrame(finishPosition, rotation))
-			fireTouchesAt(finishPosition, character, root)
-			if holdFrames then
-				RunService.Heartbeat:Wait()
-			end
+			task.wait(TRIGGER_ALL_INTERVAL)
 		end
 	end)
 end
@@ -662,7 +765,7 @@ local function rejoin(savedCFrame)
 	end
 
 	if not autoOk then
-		notify("Rejoining... (auto-run setup failed: " .. tostring(autoErr) .. ")")
+		notify("Rejoining... Auto-run setup failed: " .. tostring(autoErr))
 	else
 		notify("Rejoining...")
 	end
@@ -675,7 +778,7 @@ local function rejoin(savedCFrame)
 		end
 	end)
 	if not ok then
-		notify("Rejoin failed: " .. tostring(err))
+		notify("Failed to rejoin: " .. tostring(err))
 	end
 end
 
@@ -936,39 +1039,56 @@ local gui = create("ScreenGui", {
 local window = create("Frame", {
 	Name = "Window",
 	AnchorPoint = Vector2.new(0.5, 0),
-	Position = UDim2.new(0.5, 0, 0.1, 0),
+	Position = UDim2.new(0.5, 0, 0.08, 0),
 	Size = UDim2.fromOffset(WIDTH, HEIGHT),
-	BackgroundColor3 = COLORS.background,
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
 	BorderSizePixel = 0,
 	ClipsDescendants = true,
 	Active = true,
 	Parent = gui,
 }, {
-	corner(12),
-	create("UIStroke", { Color = COLORS.accent, Transparency = 0.45 }),
+	corner(16),
+	create("UIStroke", { Color = COLORS.stroke, Transparency = 0.15, Thickness = 1.2 }),
+	create("UIGradient", {
+		Color = ColorSequence.new(COLORS.background, COLORS.backgroundBottom),
+		Rotation = 90,
+	}),
 })
 
--- bottom-right notification / credit line
-local watermark = create("TextLabel", {
+-- bottom-right modern pill with the credit line
+local watermark = create("Frame", {
 	Name = "Watermark",
 	AnchorPoint = Vector2.new(1, 1),
-	Position = UDim2.new(1, -12, 1, -8),
-	Size = UDim2.fromOffset(420, 22),
+	Position = UDim2.new(1, -10, 1, -10),
+	Size = UDim2.new(0, 0, 0, 30),
+	AutomaticSize = Enum.AutomaticSize.X,
+	BackgroundColor3 = COLORS.panel,
+	BackgroundTransparency = 0.08,
+	BorderSizePixel = 0,
+	ZIndex = 5,
+	Parent = gui,
+}, {
+	corner(15),
+	create("UIStroke", { Color = COLORS.stroke, Transparency = 0.25 }),
+	create("UIPadding", {
+		PaddingLeft = UDim.new(0, 14),
+		PaddingRight = UDim.new(0, 14),
+	}),
+})
+local watermarkLabel = create("TextLabel", {
+	Size = UDim2.new(0, 0, 1, 0),
+	AutomaticSize = Enum.AutomaticSize.X,
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamMedium,
 	Text = CREDIT_TEXT,
 	TextColor3 = COLORS.text,
-	TextTransparency = 0.15,
-	TextSize = 13,
-	TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
-	TextStrokeTransparency = 0.35,
-	TextXAlignment = Enum.TextXAlignment.Right,
-	ZIndex = 5,
-	Parent = gui,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	Parent = watermark,
 })
 
 local function updateWatermark()
-	watermark.Text = "Press " .. guiKey.Name .. " to hide/show GUI - Made by bl4ckh0le"
+	watermarkLabel.Text = "Press " .. guiKey.Name .. " to show/hide the GUI - Made by bl4ckh0le"
 end
 updateWatermark()
 
@@ -977,7 +1097,7 @@ local uiScale = create("UIScale", { Parent = window })
 local function fitScreen()
 	-- the screen size can read as tiny just after joining, hence the lower limit
 	local height = workspace.CurrentCamera.ViewportSize.Y
-	uiScale.Scale = math.max(0.65, math.min(1, height / 480))
+	uiScale.Scale = math.max(0.65, math.min(1, height / 500))
 end
 fitScreen()
 connect(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), fitScreen)
@@ -989,9 +1109,32 @@ local header = create("Frame", {
 	Parent = window,
 })
 
+local headerIcon = create("Frame", {
+	Position = UDim2.fromOffset(14, 11),
+	Size = UDim2.fromOffset(30, 30),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
+	BorderSizePixel = 0,
+	Parent = header,
+}, {
+	corner(9),
+	create("UIGradient", {
+		Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
+		Rotation = 45,
+	}),
+})
 create("TextLabel", {
-	Position = UDim2.fromOffset(14, 0),
-	Size = UDim2.new(1, -90, 1, 0),
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold,
+	Text = "T",
+	TextColor3 = COLORS.text,
+	TextSize = 15,
+	Parent = headerIcon,
+})
+
+create("TextLabel", {
+	Position = UDim2.fromOffset(52, 8),
+	Size = UDim2.new(1, -150, 0, 20),
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamBold,
 	Text = TITLE,
@@ -1000,40 +1143,71 @@ create("TextLabel", {
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Parent = header,
 })
+create("TextLabel", {
+	Position = UDim2.fromOffset(52, 27),
+	Size = UDim2.new(1, -150, 0, 16),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamMedium,
+	Text = "Control Panel",
+	TextColor3 = COLORS.muted,
+	TextSize = 11,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Parent = header,
+})
 
-local function windowButton(text, offset, color)
-	return create("TextButton", {
+local function windowButton(text, offset, isDanger)
+	local button = create("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
 		Position = UDim2.new(1, offset, 0.5, 0),
-		Size = UDim2.fromOffset(28, 28),
-		BackgroundColor3 = color,
+		Size = UDim2.fromOffset(30, 30),
+		BackgroundColor3 = COLORS.panel,
 		BorderSizePixel = 0,
+		AutoButtonColor = false,
 		Font = Enum.Font.GothamBold,
 		Text = text,
-		TextColor3 = COLORS.text,
-		TextSize = 15,
+		TextColor3 = isDanger and COLORS.danger or COLORS.muted,
+		TextSize = 14,
 		Parent = header,
-	}, { corner(8) })
+	}, {
+		corner(9),
+		create("UIStroke", { Color = COLORS.stroke, Transparency = 0.35 }),
+	})
+	button.MouseEnter:Connect(function()
+		tween(button, { BackgroundColor3 = isDanger and COLORS.danger or COLORS.hover, TextColor3 = isDanger and COLORS.text or COLORS.text })
+	end)
+	button.MouseLeave:Connect(function()
+		tween(button, { BackgroundColor3 = COLORS.panel, TextColor3 = isDanger and COLORS.danger or COLORS.muted })
+	end)
+	return button
 end
 
-local minimizeButton = windowButton("-", -44, COLORS.panel)
-local closeButton = windowButton("X", -10, COLORS.danger)
+local minimizeButton = windowButton("-", -48, false)
+local closeButton = windowButton("X", -12, true)
 
 local tabBar = create("Frame", {
-	Position = UDim2.fromOffset(10, HEADER),
-	Size = UDim2.new(1, -20, 0, 34),
+	Position = UDim2.fromOffset(12, HEADER),
+	Size = UDim2.new(1, -24, 0, 36),
 	BackgroundColor3 = COLORS.panel,
 	BorderSizePixel = 0,
 	Parent = window,
-}, { corner(9) })
+}, {
+	corner(12),
+	create("UIStroke", { Color = COLORS.stroke, Transparency = 0.35 }),
+})
 
 local indicator = create("Frame", {
-	Position = UDim2.new(0, 3, 0, 3),
-	Size = UDim2.new(0.5, -4, 1, -6),
-	BackgroundColor3 = COLORS.accent,
+	Position = UDim2.new(0, 3, 0, 4),
+	Size = UDim2.new(0.5, -6, 1, -8),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
 	BorderSizePixel = 0,
 	Parent = tabBar,
-}, { corner(7) })
+}, {
+	corner(9),
+	create("UIGradient", {
+		Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
+		Rotation = 0,
+	}),
+})
 
 local function tabButton(text, xScale)
 	return create("TextButton", {
@@ -1043,7 +1217,7 @@ local function tabButton(text, xScale)
 		ZIndex = 2,
 		Font = Enum.Font.GothamBold,
 		Text = text,
-		TextColor3 = COLORS.text,
+		TextColor3 = COLORS.muted,
 		TextSize = 13,
 		Parent = tabBar,
 	})
@@ -1051,11 +1225,12 @@ end
 
 local function makePage()
 	return create("ScrollingFrame", {
-		Position = UDim2.fromOffset(10, HEADER + 44),
-		Size = UDim2.new(1, -20, 0, HEIGHT - HEADER - 44 - 30),
+		Position = UDim2.fromOffset(12, HEADER + 46),
+		Size = UDim2.new(1, -24, 0, HEIGHT - HEADER - 46 - 12),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
-		ScrollBarThickness = 3,
+		ScrollBarThickness = 4,
+		ScrollBarImageColor3 = COLORS.stroke,
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		Parent = window,
@@ -1089,12 +1264,14 @@ local settingsPage = makePage()
 local function showTab(isMain)
 	mainPage.Visible = isMain
 	settingsPage.Visible = not isMain
-	tween(indicator, { Position = isMain and UDim2.new(0, 3, 0, 3) or UDim2.new(0.5, 1, 0, 3) })
+	mainTab.TextColor3 = isMain and COLORS.text or COLORS.muted
+	settingsTab.TextColor3 = isMain and COLORS.muted or COLORS.text
+	tween(indicator, { Position = isMain and UDim2.new(0, 3, 0, 4) or UDim2.new(0.5, 3, 0, 4) })
 end
 
 local function makeButton(page, text, order, onClick)
 	local button = create("TextButton", {
-		Size = UDim2.new(1, -6, 0, 40),
+		Size = UDim2.new(1, -6, 0, 42),
 		LayoutOrder = order,
 		BackgroundColor3 = COLORS.panel,
 		BorderSizePixel = 0,
@@ -1104,13 +1281,23 @@ local function makeButton(page, text, order, onClick)
 		TextColor3 = COLORS.text,
 		TextSize = 14,
 		Parent = page,
-	}, { corner(9) })
+	}, {
+		corner(11),
+		create("UIStroke", { Color = COLORS.stroke, Transparency = 0.35 }),
+	})
+	local stroke = button:FindFirstChildOfClass("UIStroke")
 
 	button.MouseEnter:Connect(function()
 		tween(button, { BackgroundColor3 = COLORS.hover })
+		if stroke then
+			tween(stroke, { Color = COLORS.accent, Transparency = 0.25 })
+		end
 	end)
 	button.MouseLeave:Connect(function()
 		tween(button, { BackgroundColor3 = COLORS.panel })
+		if stroke then
+			tween(stroke, { Color = COLORS.stroke, Transparency = 0.35 })
+		end
 	end)
 	if onClick then
 		button.Activated:Connect(onClick)
@@ -1120,7 +1307,7 @@ end
 
 local function makeSection(page, text, order)
 	local headerFrame = create("Frame", {
-		Size = UDim2.new(1, -6, 0, 26),
+		Size = UDim2.new(1, -6, 0, 28),
 		LayoutOrder = order,
 		BackgroundTransparency = 1,
 		Parent = page,
@@ -1128,19 +1315,25 @@ local function makeSection(page, text, order)
 	create("Frame", {
 		AnchorPoint = Vector2.new(0, 0.5),
 		Position = UDim2.new(0, 2, 0.5, 0),
-		Size = UDim2.fromOffset(4, 16),
-		BackgroundColor3 = COLORS.accent,
+		Size = UDim2.fromOffset(4, 14),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
 		BorderSizePixel = 0,
 		Parent = headerFrame,
-	}, { corner(2) })
+	}, {
+		corner(2),
+		create("UIGradient", {
+			Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
+			Rotation = 90,
+		}),
+	})
 	create("TextLabel", {
 		Position = UDim2.fromOffset(14, 0),
 		Size = UDim2.new(1, -14, 1, 0),
 		BackgroundTransparency = 1,
 		Font = Enum.Font.GothamBold,
-		Text = text,
-		TextColor3 = COLORS.accent,
-		TextSize = 13,
+		Text = string.upper(text),
+		TextColor3 = COLORS.muted,
+		TextSize = 12,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = headerFrame,
 	})
@@ -1152,28 +1345,32 @@ local function makeToggle(page, text, order, onChange, initialState)
 	local track = create("Frame", {
 		AnchorPoint = Vector2.new(1, 0.5),
 		Position = UDim2.new(1, -12, 0.5, 0),
-		Size = UDim2.fromOffset(38, 20),
+		Size = UDim2.fromOffset(42, 22),
 		BackgroundColor3 = COLORS.off,
 		BorderSizePixel = 0,
 		Parent = button,
-	}, { corner(10) })
+	}, {
+		corner(11),
+		create("UIStroke", { Color = COLORS.stroke, Transparency = 0.3 }),
+	})
 	local knob = create("Frame", {
 		Position = UDim2.fromOffset(2, 2),
-		Size = UDim2.fromOffset(16, 16),
+		Size = UDim2.fromOffset(18, 18),
 		BackgroundColor3 = COLORS.text,
 		BorderSizePixel = 0,
 		Parent = track,
-	}, { corner(8) })
+	}, { corner(9) })
 
 	local on = false
 	local function apply(state, fire)
 		on = state == true
+		local targetX = on and 22 or 2
 		if fire then
 			tween(track, { BackgroundColor3 = on and COLORS.accent or COLORS.off })
-			tween(knob, { Position = UDim2.fromOffset(on and 20 or 2, 2) })
+			tween(knob, { Position = UDim2.fromOffset(targetX, 2) })
 		else
 			track.BackgroundColor3 = on and COLORS.accent or COLORS.off
-			knob.Position = UDim2.fromOffset(on and 20 or 2, 2)
+			knob.Position = UDim2.fromOffset(targetX, 2)
 		end
 		if fire and onChange then
 			onChange(on)
@@ -1200,19 +1397,15 @@ end
 -- Main tab: Troll
 makeSection(mainPage, "Troll", 0)
 makeButton(mainPage, "Press Troll Button", 1, pressTrollButton)
-makeButton(mainPage, "Before Troll Button Teleport", 2, function()
+makeButton(mainPage, "Teleport Before Troll Button", 2, function()
 	teleportToPosition(BEFORE_TROLL_BUTTON)
 end)
-makeButton(mainPage, "Fade Pads", 3, function()
-	slide(PADS_FROM, PADS_TO)
-end)
-makeButton(mainPage, "Fade Stairs", 4, function()
-	if not STAIRS_TO then
-		notify("Set STAIRS_TO at the top of the script first")
-		return
-	end
-	slide(STAIRS_FROM, STAIRS_TO, STAIRS_EXTRA)
-end)
+makeButton(mainPage, "Fade Pads", 3, fadePads)
+makeButton(mainPage, "Fade Stairs", 4, fadeStairs)
+local triggerAllToggle = makeToggle(mainPage, "Trigger All", 5, function(on)
+	setTriggerAll(on)
+	saveSettings()
+end, triggerAllEnabled)
 
 -- Main tab: Protection
 makeSection(mainPage, "Protection", 10)
@@ -1235,21 +1428,24 @@ end, flashbackEnabled)
 local keyButton
 keyButton = makeButton(settingsPage, "GUI Key: " .. guiKey.Name, 1, function()
 	waitingForKey = true
-	keyButton.Text = "Press a key..."
+	keyButton.Text = "Press any key..."
 end)
 makeButton(settingsPage, "Rejoin", 2, function()
 	rejoin(nil)
 end)
-local flyToggle = makeToggle(settingsPage, "X Fly / Unfly", 3, function(on)
+makeButton(settingsPage, "Reset Window Position", 3, function()
+	window.Position = UDim2.new(0.5, 0, 0.08, 0)
+end)
+local flyToggle = makeToggle(settingsPage, "Toggle Fly (X)", 4, function(on)
 	flyKeyEnabled = on
 	if on then
-		notify("X = fly. Space up, LeftCtrl down")
+		notify("Press X to toggle flying. Hold Space to go up and Left Ctrl to go down.")
 	else
 		stopFly()
 	end
 	saveSettings()
 end, flyKeyEnabled)
-local noclipToggle = makeToggle(settingsPage, "Noclip", 4, function(on)
+local noclipToggle = makeToggle(settingsPage, "Noclip", 5, function(on)
 	setNoclip(on)
 	saveSettings()
 end, noclip)
@@ -1288,6 +1484,7 @@ end)
 
 -- closing turns every feature off
 gui.Destroying:Connect(function()
+	setTriggerAll(false)
 	stopFly()
 	setNoclip(false)
 	setAntiPush(false)
@@ -1334,7 +1531,7 @@ connect(UserInputService.InputBegan, function(input)
 	if waitingForKey then
 		waitingForKey = false
 		if key == Enum.KeyCode.X then
-			notify("X is used for fly, pick another key")
+			notify("X is reserved for flying. Please choose another key.")
 		elseif key ~= Enum.KeyCode.Escape then
 			guiKey = key
 			updateWatermark()
@@ -1407,7 +1604,7 @@ connect(player.CharacterAdded, function(character)
 			if character.Parent and root.Parent and humanoid.Health > 0 then
 				disableAntiPushForMovement()
 				place(root, target)
-				notify("Flashback: back to death spot")
+				notify("Flashback: returned to your death location.")
 			end
 		end)
 	end
@@ -1415,7 +1612,7 @@ end)
 
 connect(TeleportService.TeleportInitFailed, function(who, _, message)
 	if who == player then
-		notify("Rejoin failed: " .. tostring(message))
+		notify("Failed to rejoin: " .. tostring(message))
 	end
 end)
 
@@ -1428,6 +1625,9 @@ saveSettings()
 
 if antiPush then
 	setAntiPush(true) -- apply the saved toggle and show its warning once
+end
+if triggerAllEnabled then
+	setTriggerAll(true) -- resume the saved Trigger All loop
 end
 if player.Character then
 	watchCharacter(player.Character)
@@ -1447,7 +1647,7 @@ if pendingRestore then
 				disableAntiPushForMovement()
 				place(root, pendingRestore)
 				deleteFile(THAW_FILE)
-				notify("Position restored")
+				notify("Position restored.")
 			end
 		end
 	end)
