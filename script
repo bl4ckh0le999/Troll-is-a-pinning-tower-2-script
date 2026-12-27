@@ -1,0 +1,1465 @@
+local CORE_SOURCE = [==========[
+--[[
+	Troll Is A Pinning Tower 2 - control panel
+
+	Script type : LocalScript
+]]
+
+--------------------------------------------------------------------------------
+-- CONFIG
+--------------------------------------------------------------------------------
+local TITLE = "Troll Is A Pinning Tower 2"
+
+local TROLL_BUTTON = Vector3.new(-79, 144, -81)
+local BEFORE_TROLL_BUTTON = Vector3.new(-17, 135, -67)
+local PADS_FROM = Vector3.new(-77, 143, -63)
+local PADS_TO = Vector3.new(-77, 143, -15)
+local STAIRS_FROM = Vector3.new(-54, 293, 11)
+local STAIRS_TO = Vector3.new(-70, 285, 12)
+local STAIRS_EXTRA = Vector3.new(-70, 274, 34)
+
+local TOUCH_FRAMES = 0 -- extra physics frames held at each touch point (0 = instant, uses firetouchinterest)
+local TOUCH_SINK = 0.3 -- studs pushed down so your feet really touch the part
+local SLIDE_STEP = 3 -- studs between sampled points while sliding (lower it if a pad gets skipped)
+local UNJAIL_HEIGHT = 15 -- studs (raise it if you drop back into the cage)
+local FLY_SPEED = 60
+local FLASHBACK_DELAY = 0.1 -- seconds after respawning before Flashback teleports back
+local NOTIFY_LIFETIME = 5 -- seconds a notification stays on screen
+
+local CREDIT_TEXT = "Press K to hide/show GUI - Made by bl4ckh0le"
+local ANTI_PUSH_WARNING = "Fly won't work if this is activated, disactivate to fly again"
+
+local WORKSPACE_FOLDER = "TT2"
+local SETTINGS_FILE = WORKSPACE_FOLDER .. "/settings.json"
+local THAW_FILE = WORKSPACE_FOLDER .. "/thaw.json"
+local AUTOEXEC_FOLDER = "autoexec"
+local AUTOEXEC_FILE = AUTOEXEC_FOLDER .. "/TT2_autoload.lua"
+
+local WIDTH, HEIGHT, HEADER = 340, 420, 44
+
+local COLORS = {
+	background = Color3.fromRGB(20, 21, 28),
+	panel = Color3.fromRGB(32, 34, 45),
+	hover = Color3.fromRGB(46, 49, 64),
+	accent = Color3.fromRGB(124, 92, 255),
+	text = Color3.fromRGB(238, 239, 245),
+	muted = Color3.fromRGB(150, 154, 172),
+	danger = Color3.fromRGB(231, 76, 96),
+	off = Color3.fromRGB(78, 81, 100),
+}
+
+--------------------------------------------------------------------------------
+-- SERVICES AND STATE
+--------------------------------------------------------------------------------
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local previousGui = playerGui:FindFirstChild("TT2Panel")
+if previousGui then
+	previousGui:Destroy()
+end
+
+--------------------------------------------------------------------------------
+-- EXECUTOR FILES (settings, thaw save, auto-run)
+--------------------------------------------------------------------------------
+local executorEnv = _G
+pcall(function()
+	local genv = getgenv and getgenv()
+	if type(genv) == "table" then
+		executorEnv = genv
+	end
+end)
+
+local fsWrite = executorEnv.writefile or executorEnv.write_file
+local fsRead = executorEnv.readfile or executorEnv.read_file
+local fsIsFile = executorEnv.isfile or executorEnv.is_file
+local fsMakeFolder = executorEnv.makefolder or executorEnv.make_folder
+local fsIsFolder = executorEnv.isfolder or executorEnv.is_folder
+local fsDelete = executorEnv.delfile or executorEnv.delete_file
+local hasFileAccess = type(fsWrite) == "function"
+	and type(fsRead) == "function"
+	and type(fsIsFile) == "function"
+
+local function ensureFolder(path)
+	if type(fsIsFolder) == "function" then
+		local ok, exists = pcall(fsIsFolder, path)
+		if ok and exists then
+			return true
+		end
+	end
+	if type(fsMakeFolder) == "function" then
+		local ok = pcall(fsMakeFolder, path)
+		return ok
+	end
+	return false
+end
+
+local function fileExists(path)
+	if not hasFileAccess then
+		return false
+	end
+	local ok, exists = pcall(fsIsFile, path)
+	return ok and exists == true
+end
+
+local function writeText(path, text)
+	if not hasFileAccess then
+		return false
+	end
+	local ok = pcall(fsWrite, path, text)
+	return ok
+end
+
+local function readText(path)
+	if not hasFileAccess then
+		return nil
+	end
+	local ok, exists = pcall(fsIsFile, path)
+	if not ok or not exists then
+		return nil
+	end
+	local readOk, content = pcall(fsRead, path)
+	if readOk and type(content) == "string" then
+		return content
+	end
+	return nil
+end
+
+local function deleteFile(path)
+	if not hasFileAccess then
+		return
+	end
+	if type(fsDelete) == "function" then
+		pcall(fsDelete, path)
+	else
+		pcall(fsWrite, path, "")
+	end
+end
+
+local function keyFromName(name)
+	if type(name) ~= "string" then
+		return nil
+	end
+	local ok, key = pcall(function()
+		return Enum.KeyCode[name]
+	end)
+	if ok and typeof(key) == "EnumItem" then
+		return key
+	end
+	return nil
+end
+
+local function loadSettingsFile()
+	if not hasFileAccess then
+		return {}
+	end
+	local content = readText(SETTINGS_FILE)
+	if not content or content == "" then
+		return {}
+	end
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(content)
+	end)
+	if ok and type(decoded) == "table" then
+		return decoded
+	end
+	return {}
+end
+
+local savedSettings = loadSettingsFile()
+
+local connections = {}
+local guiKey = keyFromName(savedSettings.guiKey) or Enum.KeyCode.K
+if guiKey == Enum.KeyCode.X then
+	guiKey = Enum.KeyCode.K -- X is reserved for fly
+end
+local waitingForKey = false
+local busy = false -- true while a teleport or slide is running
+local flyKeyEnabled = savedSettings.flyKeyEnabled == true
+local flying = false
+local flyObjects = {}
+local noclip = savedSettings.noclip == true
+local noclipped = {}
+local antiPush = savedSettings.antiPush == true
+local antiPushNoticeShown = false
+local ghosted = {}
+local holdPosition = nil
+local jumpUntil = 0
+local flashbackEnabled = savedSettings.flashback == true
+local flashbackCFrame = nil
+local flashbackPending = false
+local toastContainer -- stacked notification holder (created with the GUI)
+local toastOrder = 0
+local stopFly -- forward declaration, defined in the fly section
+local setAntiPush -- forward declaration, defined in the anti-push section
+local disableAntiPushForMovement -- forward declaration
+local antiPushToggle -- forward declaration, created with the GUI
+
+local function saveSettings()
+	if not hasFileAccess then
+		return
+	end
+	ensureFolder(WORKSPACE_FOLDER)
+	local data = {
+		guiKey = guiKey.Name,
+		flyKeyEnabled = flyKeyEnabled,
+		noclip = noclip,
+		antiPush = antiPush,
+		flashback = flashbackEnabled,
+	}
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(data)
+	end)
+	if ok then
+		writeText(SETTINGS_FILE, encoded)
+	end
+end
+
+-- Data carried over by Thaw / Rejoin
+local arrival = nil
+do
+	local ok, data = pcall(function()
+		return TeleportService:GetLocalPlayerTeleportData()
+	end)
+	if ok and type(data) == "table" and data.tt2 then
+		arrival = data
+		local arrivalKey = keyFromName(data.guiKey)
+		if arrivalKey and arrivalKey ~= Enum.KeyCode.X then
+			guiKey = arrivalKey
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- THAW SAVE + AUTO-RUN FILE
+--------------------------------------------------------------------------------
+local THAW_MAX_AGE = 300 -- seconds before an old thaw save is ignored
+
+local function saveThawFile(cframe)
+	if not hasFileAccess then
+		return
+	end
+	ensureFolder(WORKSPACE_FOLDER)
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode({
+			cframe = { cframe:GetComponents() },
+			time = os.time(),
+		})
+	end)
+	if ok then
+		writeText(THAW_FILE, encoded)
+	end
+end
+
+local function loadThawFile()
+	if not hasFileAccess then
+		return nil
+	end
+	local content = readText(THAW_FILE)
+	if not content or content == "" then
+		return nil
+	end
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(content)
+	end)
+	if not ok or type(decoded) ~= "table" then
+		return nil
+	end
+	local components = decoded.cframe
+	if type(components) ~= "table" or #components ~= 12 then
+		return nil
+	end
+	if type(decoded.time) == "number" and os.time() - decoded.time > THAW_MAX_AGE then
+		deleteFile(THAW_FILE)
+		return nil
+	end
+	return components
+end
+
+local function buildWrapper(core)
+	local open = "[" .. string.rep("=", 10) .. "["
+	local close = "]" .. string.rep("=", 10) .. "]"
+	return table.concat({
+		"-- Troll Is A Pinning Tower 2 auto-run wrapper (created automatically for Thaw / Rejoin)",
+		"local CORE_SOURCE = " .. open,
+		core,
+		close,
+		"local environment = (typeof(getgenv) == \"function\" and getgenv()) or _G",
+		"environment.TT2_CORE_SOURCE = CORE_SOURCE",
+		"local loader = loadstring or (getfenv and getfenv().loadstring)",
+		"if not loader then return end",
+		"return loader(CORE_SOURCE, \"TT2_Core\")()",
+		"",
+	}, "\n")
+end
+
+local function getQueueOnTeleport()
+	local candidates = {
+		executorEnv.queue_on_teleport,
+		executorEnv.queueonteleport,
+		executorEnv.syn_queue_on_teleport,
+		executorEnv.fluxus_queue_on_teleport,
+	}
+	for _, holderName in ipairs({ "syn", "fluxus", "http" }) do
+		local ok, holder = pcall(function()
+			return executorEnv[holderName]
+		end)
+		if ok and type(holder) == "table" and type(holder.queue_on_teleport) == "function" then
+			table.insert(candidates, holder.queue_on_teleport)
+		end
+	end
+	for _, candidate in ipairs(candidates) do
+		if type(candidate) == "function" then
+			return candidate
+		end
+	end
+	return nil
+end
+
+local function installAutoRun()
+	local core = executorEnv.TT2_CORE_SOURCE
+	if type(core) ~= "string" or #core == 0 then
+		pcall(function()
+			local genv = (typeof(getgenv) == "function" and getgenv()) or _G
+			core = genv.TT2_CORE_SOURCE
+		end)
+	end
+	if type(core) ~= "string" or #core == 0 then
+		return false, "script source unavailable"
+	end
+
+	local wrapper = buildWrapper(core)
+	local fileOk = false
+	if hasFileAccess then
+		ensureFolder(WORKSPACE_FOLDER)
+		ensureFolder(AUTOEXEC_FOLDER)
+		fileOk = writeText(AUTOEXEC_FILE, wrapper)
+	end
+
+	local queued = false
+	local queueErr = "queue_on_teleport unavailable"
+	local queueFn = getQueueOnTeleport()
+	if queueFn then
+		local ok, err = pcall(function()
+			return queueFn(wrapper)
+		end)
+		if ok then
+			queued = true
+		else
+			queueErr = tostring(err)
+		end
+	end
+
+	if queued then
+		return true, "queued for teleport", wrapper
+	end
+	if fileOk then
+		return true, "saved to autoexec", wrapper
+	end
+	if not hasFileAccess then
+		return false, "no executor file functions", wrapper
+	end
+	return false, tostring(queueErr), wrapper
+end
+
+local pendingRestore = nil
+do
+	if arrival and type(arrival.cframe) == "table" and #arrival.cframe == 12 then
+		local ok, restored = pcall(function()
+			return CFrame.new(table.unpack(arrival.cframe))
+		end)
+		if ok then
+			pendingRestore = restored
+		end
+	end
+	if not pendingRestore then
+		local components = loadThawFile()
+		if components then
+			local ok, restored = pcall(function()
+				return CFrame.new(table.unpack(components))
+			end)
+			if ok then
+				pendingRestore = restored
+			end
+		end
+	end
+end
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(connections, connection)
+	return connection
+end
+
+-- Styled toast notification: fades in, stays for 5 seconds, fades out
+local function notify(message)
+	if not toastContainer then
+		return
+	end
+	toastOrder = toastOrder + 1
+
+	local toast = Instance.new("Frame")
+	toast.Name = "Notification"
+	toast.LayoutOrder = toastOrder
+	toast.Size = UDim2.new(1, 0, 0, 0)
+	toast.AutomaticSize = Enum.AutomaticSize.Y
+	toast.BackgroundColor3 = COLORS.panel
+	toast.BackgroundTransparency = 1
+	toast.BorderSizePixel = 0
+	toast.Parent = toastContainer
+
+	local toastCorner = Instance.new("UICorner")
+	toastCorner.CornerRadius = UDim.new(0, 10)
+	toastCorner.Parent = toast
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = COLORS.accent
+	stroke.Transparency = 1
+	stroke.Parent = toast
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingTop = UDim.new(0, 9)
+	padding.PaddingBottom = UDim.new(0, 9)
+	padding.PaddingLeft = UDim.new(0, 12)
+	padding.PaddingRight = UDim.new(0, 12)
+	padding.Parent = toast
+
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(1, 0, 0, 0)
+	label.AutomaticSize = Enum.AutomaticSize.Y
+	label.Font = Enum.Font.GothamMedium
+	label.Text = message
+	label.TextColor3 = COLORS.text
+	label.TextTransparency = 1
+	label.TextSize = 13
+	label.TextWrapped = true
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = toast
+
+	local fadeIn = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	TweenService:Create(toast, fadeIn, { BackgroundTransparency = 0 }):Play()
+	TweenService:Create(stroke, fadeIn, { Transparency = 0.45 }):Play()
+	TweenService:Create(label, fadeIn, { TextTransparency = 0 }):Play()
+
+	task.delay(NOTIFY_LIFETIME, function()
+		if not toast.Parent then
+			return
+		end
+		local fadeOut = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		TweenService:Create(toast, fadeOut, { BackgroundTransparency = 1 }):Play()
+		TweenService:Create(stroke, fadeOut, { Transparency = 1 }):Play()
+		TweenService:Create(label, fadeOut, { TextTransparency = 1 }):Play()
+		task.delay(0.4, function()
+			if toast.Parent then
+				toast:Destroy()
+			end
+		end)
+	end)
+end
+
+--------------------------------------------------------------------------------
+-- CHARACTER HELPERS
+--------------------------------------------------------------------------------
+local function getCharacter()
+	local character = player.Character
+	if not character then
+		return nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root or humanoid.Health <= 0 then
+		return nil
+	end
+	return character, humanoid, root
+end
+
+local function place(root, cframe)
+	root.CFrame = cframe
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function restoreCollisions(parts)
+	for part in pairs(parts) do
+		if part.Parent then
+			part.CanCollide = true
+		end
+	end
+end
+
+-- Flashback: remember where the character died so it can return after respawn
+local function watchCharacter(character)
+	local humanoid = character:WaitForChild("Humanoid", 10)
+	if not humanoid then
+		return
+	end
+	connect(humanoid.Died, function()
+		if not flashbackEnabled then
+			return
+		end
+		local root = character:FindFirstChild("HumanoidRootPart")
+		if root then
+			flashbackCFrame = root.CFrame
+			flashbackPending = true
+		end
+	end)
+	connect(humanoid.Seated, function(active)
+		if active and antiPush then
+			humanoid.Sit = false
+			local root = character:FindFirstChild("HumanoidRootPart")
+			local seatWeld = (root and root:FindFirstChild("SeatWeld")) or character:FindFirstChild("SeatWeld")
+			if seatWeld then
+				seatWeld:Destroy()
+			end
+		end
+	end)
+end
+
+--------------------------------------------------------------------------------
+-- TELEPORT ACTIONS
+--------------------------------------------------------------------------------
+-- Instant touch: if the executor exposes firetouchinterest, trigger every part
+-- around the teleport spot immediately (no physics frame needed).
+local fireTouchInterest = executorEnv.firetouchinterest
+local touchOverlapParams = OverlapParams.new()
+touchOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+local TOUCH_BOX = Vector3.new(6, 7, 6)
+
+local function fireTouchesAt(position, character, root)
+	if type(fireTouchInterest) ~= "function" then
+		return
+	end
+	touchOverlapParams.FilterDescendantsInstances = { character }
+	local ok, overlaps = pcall(function()
+		return workspace:GetPartBoundsInBox(CFrame.new(position), TOUCH_BOX, touchOverlapParams)
+	end)
+	if not ok or not overlaps then
+		return
+	end
+	for _, other in ipairs(overlaps) do
+		if other.CanTouch then
+			pcall(fireTouchInterest, root, other, 0)
+			pcall(fireTouchInterest, root, other, 1)
+		end
+	end
+end
+
+local hasInstantTouch = type(fireTouchInterest) == "function"
+
+-- Go somewhere, do something, come straight back.
+local function quickTrip(action)
+	local character, _, root = getCharacter()
+	if busy or not root then
+		return
+	end
+	disableAntiPushForMovement()
+	busy = true
+
+	local camera = workspace.CurrentCamera
+	local cameraType = camera.CameraType
+	camera.CameraType = Enum.CameraType.Scriptable -- your own view stays still
+
+	local home = root.CFrame
+	local velocity = root.AssemblyLinearVelocity
+	local ok, err = pcall(action, root, home.Rotation, character)
+
+	if root.Parent then
+		place(root, home)
+		root.AssemblyLinearVelocity = velocity
+	end
+	camera.CameraType = cameraType
+	busy = false
+
+	if not ok then
+		warn("[TT2] " .. tostring(err))
+	end
+end
+
+local function touchCFrame(position, rotation)
+	return CFrame.new(position - Vector3.new(0, TOUCH_SINK, 0)) * rotation
+end
+
+-- With TOUCH_FRAMES = 0 and firetouchinterest available, the whole trip happens
+-- inside a single frame, so nobody ever sees the character move.
+local function pressTrollButton()
+	quickTrip(function(root, rotation, character)
+		local frames = TOUCH_FRAMES
+		if frames <= 0 and not hasInstantTouch then
+			frames = 3 -- fallback when the executor has no firetouchinterest
+		end
+		if frames <= 0 then
+			place(root, touchCFrame(TROLL_BUTTON, rotation))
+			fireTouchesAt(TROLL_BUTTON, character, root)
+			return
+		end
+		for _ = 1, frames do
+			place(root, touchCFrame(TROLL_BUTTON, rotation))
+			fireTouchesAt(TROLL_BUTTON, character, root)
+			RunService.Heartbeat:Wait()
+		end
+	end)
+end
+
+local function slide(from, to, finishPosition)
+	quickTrip(function(root, rotation, character)
+		local steps = math.max(1, math.ceil((to - from).Magnitude / SLIDE_STEP))
+		local holdFrames = TOUCH_FRAMES > 0 or not hasInstantTouch
+		for i = 0, steps do
+			local point = from:Lerp(to, i / steps)
+			place(root, touchCFrame(point, rotation))
+			fireTouchesAt(point, character, root)
+			if holdFrames then
+				RunService.Heartbeat:Wait()
+			end
+		end
+		if finishPosition then
+			place(root, touchCFrame(finishPosition, rotation))
+			fireTouchesAt(finishPosition, character, root)
+			if holdFrames then
+				RunService.Heartbeat:Wait()
+			end
+		end
+	end)
+end
+
+local function teleportToPosition(position)
+	local _, _, root = getCharacter()
+	if root and not busy then
+		disableAntiPushForMovement()
+		place(root, CFrame.new(position) * root.CFrame.Rotation)
+	end
+end
+
+local function unjail()
+	local _, _, root = getCharacter()
+	if root and not busy then
+		disableAntiPushForMovement()
+		place(root, root.CFrame + Vector3.new(0, UNJAIL_HEIGHT, 0))
+	end
+end
+
+local function rejoin(savedCFrame)
+	disableAntiPushForMovement()
+	saveSettings()
+	if savedCFrame then
+		saveThawFile(savedCFrame)
+	else
+		deleteFile(THAW_FILE)
+	end
+	local autoOk, autoErr = installAutoRun()
+
+	local data = { tt2 = true, guiKey = guiKey.Name }
+	if savedCFrame then
+		data.cframe = { savedCFrame:GetComponents() }
+	end
+
+	if not autoOk then
+		notify("Rejoining... (auto-run setup failed: " .. tostring(autoErr) .. ")")
+	else
+		notify("Rejoining...")
+	end
+	local ok, err = pcall(function()
+		if #Players:GetPlayers() > 1 then
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player, "", data)
+		else
+			-- this server shuts down when you leave, so ask for the place instead
+			TeleportService:Teleport(game.PlaceId, player, data)
+		end
+	end)
+	if not ok then
+		notify("Rejoin failed: " .. tostring(err))
+	end
+end
+
+local function thaw()
+	local _, _, root = getCharacter()
+	if root and not busy then
+		rejoin(root.CFrame)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- ANTI-SLAP / ANTI-PUSH
+--------------------------------------------------------------------------------
+local function isOutsideForce(object)
+	if object.Name:sub(1, 4) == "TT2_" then
+		return false -- our own fly objects
+	end
+	return object:IsA("BodyMover")
+		or object:IsA("LinearVelocity")
+		or object:IsA("VectorForce")
+		or object:IsA("AngularVelocity")
+		or object:IsA("LineForce")
+		or object:IsA("Torque")
+		or object:IsA("AlignPosition")
+end
+
+local function unseat(character, humanoid, root)
+	if humanoid.Sit or humanoid.SeatPart then
+		humanoid.Sit = false
+		humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+	local seatWeld = root:FindFirstChild("SeatWeld") or character:FindFirstChild("SeatWeld")
+	if seatWeld then
+		seatWeld:Destroy()
+	end
+end
+
+local function blockPushes(character, humanoid, root)
+	-- never sit / never get sat on while anti-push is on
+	unseat(character, humanoid, root)
+
+	-- forces that something attached to you
+	for _, object in ipairs(character:GetDescendants()) do
+		if isOutsideForce(object) then
+			object:Destroy()
+		end
+	end
+
+	-- other players can't shove or fling you
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= player and other.Character then
+			for _, part in ipairs(other.Character:GetDescendants()) do
+				if part:IsA("BasePart") and part.CanCollide then
+					ghosted[part] = true
+					part.CanCollide = false
+				end
+			end
+		end
+	end
+
+	humanoid.PlatformStand = false
+
+	-- only your own controls get to move you
+	local move = humanoid.MoveDirection
+	local velocity = root.AssemblyLinearVelocity
+	local jumpSpeed = humanoid.UseJumpPower and humanoid.JumpPower
+		or math.sqrt(2 * workspace.Gravity * humanoid.JumpHeight)
+	local maxRise = os.clock() < jumpUntil and jumpSpeed or humanoid.WalkSpeed
+
+	root.AssemblyLinearVelocity = Vector3.new(
+		move.X * humanoid.WalkSpeed,
+		math.min(velocity.Y, maxRise),
+		move.Z * humanoid.WalkSpeed
+	)
+	root.AssemblyAngularVelocity = Vector3.zero
+
+	-- standing still means locked to this spot
+	if move.Magnitude > 0.05 then
+		holdPosition = nil
+	else
+		holdPosition = holdPosition or root.Position
+		local drift = Vector3.new(root.Position.X - holdPosition.X, 0, root.Position.Z - holdPosition.Z)
+		if drift.Magnitude > 0.1 then
+			root.CFrame = root.CFrame - drift
+		end
+	end
+end
+
+setAntiPush = function(on)
+	antiPush = on
+	holdPosition = nil
+
+	if on and flying then
+		stopFly()
+	end
+
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, not on)
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, not on)
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, not on)
+		if on and character then
+			local root = character:FindFirstChild("HumanoidRootPart")
+			if root then
+				unseat(character, humanoid, root)
+			end
+		end
+	end
+
+	if not on then
+		restoreCollisions(ghosted)
+		ghosted = {}
+	elseif not antiPushNoticeShown then
+		antiPushNoticeShown = true
+		notify(ANTI_PUSH_WARNING)
+	end
+end
+
+-- Teleporting and flying glitch while anti-push is active, so turn it off first.
+disableAntiPushForMovement = function()
+	if not antiPush then
+		return
+	end
+	setAntiPush(false)
+	if antiPushToggle then
+		antiPushToggle.Set(false, false)
+	end
+	saveSettings()
+end
+
+--------------------------------------------------------------------------------
+-- FLY AND NOCLIP
+--------------------------------------------------------------------------------
+stopFly = function()
+	if not flying then
+		return
+	end
+	flying = false
+	holdPosition = nil
+
+	for _, object in ipairs(flyObjects) do
+		object:Destroy()
+	end
+	flyObjects = {}
+
+	local _, humanoid = getCharacter()
+	if humanoid then
+		humanoid.PlatformStand = false
+		humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+end
+
+local function startFly()
+	local _, humanoid, root = getCharacter()
+	if flying or not root then
+		return
+	end
+	disableAntiPushForMovement()
+	flying = true
+
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "TT2_Attachment"
+	attachment.Parent = root
+
+	local velocity = Instance.new("LinearVelocity")
+	velocity.Name = "TT2_Velocity"
+	velocity.Attachment0 = attachment
+	velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	velocity.MaxForce = math.huge
+	velocity.VectorVelocity = Vector3.zero
+	velocity.Parent = root
+
+	local align = Instance.new("AlignOrientation")
+	align.Name = "TT2_Align"
+	align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	align.Attachment0 = attachment
+	align.MaxTorque = math.huge
+	align.Responsiveness = 50
+	align.CFrame = root.CFrame.Rotation
+	align.Parent = root
+
+	flyObjects = { velocity, align, attachment }
+	humanoid.PlatformStand = true
+end
+
+local function updateFly()
+	if not flying then
+		return
+	end
+	local _, _, root = getCharacter()
+	local velocity, align = flyObjects[1], flyObjects[2]
+	if not root or not velocity.Parent then
+		stopFly()
+		return
+	end
+
+	local camera = workspace.CurrentCamera.CFrame
+	local up = Vector3.new(0, 1, 0)
+	local direction = Vector3.zero
+
+	if not UserInputService:GetFocusedTextBox() then
+		local function held(key)
+			return UserInputService:IsKeyDown(key)
+		end
+		if held(Enum.KeyCode.W) then direction = direction + camera.LookVector end
+		if held(Enum.KeyCode.S) then direction = direction - camera.LookVector end
+		if held(Enum.KeyCode.D) then direction = direction + camera.RightVector end
+		if held(Enum.KeyCode.A) then direction = direction - camera.RightVector end
+		if held(Enum.KeyCode.Space) then direction = direction + up end
+		if held(Enum.KeyCode.LeftControl) then direction = direction - up end
+	end
+
+	if direction.Magnitude > 0 then
+		direction = direction.Unit * FLY_SPEED
+	end
+	velocity.VectorVelocity = direction
+	align.CFrame = camera.Rotation
+end
+
+local function setNoclip(on)
+	noclip = on
+	if not on then
+		restoreCollisions(noclipped)
+		noclipped = {}
+	end
+end
+
+--------------------------------------------------------------------------------
+-- GUI BUILDING BLOCKS
+--------------------------------------------------------------------------------
+local function create(className, properties, children)
+	local object = Instance.new(className)
+	for name, value in pairs(properties) do
+		object[name] = value
+	end
+	for _, child in ipairs(children or {}) do
+		child.Parent = object
+	end
+	return object
+end
+
+local function corner(radius)
+	return create("UICorner", { CornerRadius = UDim.new(0, radius) })
+end
+
+local function tween(object, goal)
+	TweenService:Create(object, TweenInfo.new(0.18, Enum.EasingStyle.Quad), goal):Play()
+end
+
+local gui = create("ScreenGui", {
+	Name = "TT2Panel",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 100,
+})
+
+local window = create("Frame", {
+	Name = "Window",
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 0.1, 0),
+	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	BackgroundColor3 = COLORS.background,
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+	Active = true,
+	Parent = gui,
+}, {
+	corner(12),
+	create("UIStroke", { Color = COLORS.accent, Transparency = 0.45 }),
+})
+
+-- bottom-right notification / credit line
+local watermark = create("TextLabel", {
+	Name = "Watermark",
+	AnchorPoint = Vector2.new(1, 1),
+	Position = UDim2.new(1, -12, 1, -8),
+	Size = UDim2.fromOffset(420, 22),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamMedium,
+	Text = CREDIT_TEXT,
+	TextColor3 = COLORS.text,
+	TextTransparency = 0.15,
+	TextSize = 13,
+	TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
+	TextStrokeTransparency = 0.35,
+	TextXAlignment = Enum.TextXAlignment.Right,
+	ZIndex = 5,
+	Parent = gui,
+})
+
+local function updateWatermark()
+	watermark.Text = "Press " .. guiKey.Name .. " to hide/show GUI - Made by bl4ckh0le"
+end
+updateWatermark()
+
+-- shrink the window on small (phone) screens
+local uiScale = create("UIScale", { Parent = window })
+local function fitScreen()
+	-- the screen size can read as tiny just after joining, hence the lower limit
+	local height = workspace.CurrentCamera.ViewportSize.Y
+	uiScale.Scale = math.max(0.65, math.min(1, height / 480))
+end
+fitScreen()
+connect(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), fitScreen)
+
+local header = create("Frame", {
+	Size = UDim2.new(1, 0, 0, HEADER),
+	BackgroundTransparency = 1,
+	Active = true,
+	Parent = window,
+})
+
+create("TextLabel", {
+	Position = UDim2.fromOffset(14, 0),
+	Size = UDim2.new(1, -90, 1, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold,
+	Text = TITLE,
+	TextColor3 = COLORS.text,
+	TextSize = 15,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Parent = header,
+})
+
+local function windowButton(text, offset, color)
+	return create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, offset, 0.5, 0),
+		Size = UDim2.fromOffset(28, 28),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamBold,
+		Text = text,
+		TextColor3 = COLORS.text,
+		TextSize = 15,
+		Parent = header,
+	}, { corner(8) })
+end
+
+local minimizeButton = windowButton("-", -44, COLORS.panel)
+local closeButton = windowButton("X", -10, COLORS.danger)
+
+local tabBar = create("Frame", {
+	Position = UDim2.fromOffset(10, HEADER),
+	Size = UDim2.new(1, -20, 0, 34),
+	BackgroundColor3 = COLORS.panel,
+	BorderSizePixel = 0,
+	Parent = window,
+}, { corner(9) })
+
+local indicator = create("Frame", {
+	Position = UDim2.new(0, 3, 0, 3),
+	Size = UDim2.new(0.5, -4, 1, -6),
+	BackgroundColor3 = COLORS.accent,
+	BorderSizePixel = 0,
+	Parent = tabBar,
+}, { corner(7) })
+
+local function tabButton(text, xScale)
+	return create("TextButton", {
+		Position = UDim2.new(xScale, 0, 0, 0),
+		Size = UDim2.new(0.5, 0, 1, 0),
+		BackgroundTransparency = 1,
+		ZIndex = 2,
+		Font = Enum.Font.GothamBold,
+		Text = text,
+		TextColor3 = COLORS.text,
+		TextSize = 13,
+		Parent = tabBar,
+	})
+end
+
+local function makePage()
+	return create("ScrollingFrame", {
+		Position = UDim2.fromOffset(10, HEADER + 44),
+		Size = UDim2.new(1, -20, 0, HEIGHT - HEADER - 44 - 30),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		Parent = window,
+	}, {
+		create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }),
+	})
+end
+
+toastContainer = create("Frame", {
+	Name = "Notifications",
+	AnchorPoint = Vector2.new(0.5, 1),
+	Position = UDim2.new(0.5, 0, 1, -40),
+	Size = UDim2.fromOffset(WIDTH, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	ZIndex = 4,
+	Parent = gui,
+}, {
+	create("UIListLayout", {
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+	}),
+})
+
+local mainTab = tabButton("Main", 0)
+local settingsTab = tabButton("Settings", 0.5)
+local mainPage = makePage()
+local settingsPage = makePage()
+
+local function showTab(isMain)
+	mainPage.Visible = isMain
+	settingsPage.Visible = not isMain
+	tween(indicator, { Position = isMain and UDim2.new(0, 3, 0, 3) or UDim2.new(0.5, 1, 0, 3) })
+end
+
+local function makeButton(page, text, order, onClick)
+	local button = create("TextButton", {
+		Size = UDim2.new(1, -6, 0, 40),
+		LayoutOrder = order,
+		BackgroundColor3 = COLORS.panel,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		Font = Enum.Font.GothamMedium,
+		Text = text,
+		TextColor3 = COLORS.text,
+		TextSize = 14,
+		Parent = page,
+	}, { corner(9) })
+
+	button.MouseEnter:Connect(function()
+		tween(button, { BackgroundColor3 = COLORS.hover })
+	end)
+	button.MouseLeave:Connect(function()
+		tween(button, { BackgroundColor3 = COLORS.panel })
+	end)
+	if onClick then
+		button.Activated:Connect(onClick)
+	end
+	return button
+end
+
+local function makeSection(page, text, order)
+	local headerFrame = create("Frame", {
+		Size = UDim2.new(1, -6, 0, 26),
+		LayoutOrder = order,
+		BackgroundTransparency = 1,
+		Parent = page,
+	})
+	create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 2, 0.5, 0),
+		Size = UDim2.fromOffset(4, 16),
+		BackgroundColor3 = COLORS.accent,
+		BorderSizePixel = 0,
+		Parent = headerFrame,
+	}, { corner(2) })
+	create("TextLabel", {
+		Position = UDim2.fromOffset(14, 0),
+		Size = UDim2.new(1, -14, 1, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		Text = text,
+		TextColor3 = COLORS.accent,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = headerFrame,
+	})
+	return headerFrame
+end
+
+local function makeToggle(page, text, order, onChange, initialState)
+	local button = makeButton(page, text, order)
+	local track = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(38, 20),
+		BackgroundColor3 = COLORS.off,
+		BorderSizePixel = 0,
+		Parent = button,
+	}, { corner(10) })
+	local knob = create("Frame", {
+		Position = UDim2.fromOffset(2, 2),
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor3 = COLORS.text,
+		BorderSizePixel = 0,
+		Parent = track,
+	}, { corner(8) })
+
+	local on = false
+	local function apply(state, fire)
+		on = state == true
+		if fire then
+			tween(track, { BackgroundColor3 = on and COLORS.accent or COLORS.off })
+			tween(knob, { Position = UDim2.fromOffset(on and 20 or 2, 2) })
+		else
+			track.BackgroundColor3 = on and COLORS.accent or COLORS.off
+			knob.Position = UDim2.fromOffset(on and 20 or 2, 2)
+		end
+		if fire and onChange then
+			onChange(on)
+		end
+	end
+
+	button.Activated:Connect(function()
+		apply(not on, true)
+	end)
+	if initialState ~= nil then
+		apply(initialState, false)
+	end
+	return {
+		Set = apply,
+		Get = function()
+			return on
+		end,
+	}
+end
+
+--------------------------------------------------------------------------------
+-- BUTTONS
+--------------------------------------------------------------------------------
+-- Main tab: Troll
+makeSection(mainPage, "Troll", 0)
+makeButton(mainPage, "Press Troll Button", 1, pressTrollButton)
+makeButton(mainPage, "Before Troll Button Teleport", 2, function()
+	teleportToPosition(BEFORE_TROLL_BUTTON)
+end)
+makeButton(mainPage, "Fade Pads", 3, function()
+	slide(PADS_FROM, PADS_TO)
+end)
+makeButton(mainPage, "Fade Stairs", 4, function()
+	if not STAIRS_TO then
+		notify("Set STAIRS_TO at the top of the script first")
+		return
+	end
+	slide(STAIRS_FROM, STAIRS_TO, STAIRS_EXTRA)
+end)
+
+-- Main tab: Protection
+makeSection(mainPage, "Protection", 10)
+makeButton(mainPage, "Unjail", 11, unjail)
+makeButton(mainPage, "Unfreeze / Thaw", 12, thaw)
+antiPushToggle = makeToggle(mainPage, "Anti-Slap / Anti-Push", 13, function(on)
+	setAntiPush(on)
+	saveSettings()
+end, antiPush)
+local flashbackToggle = makeToggle(mainPage, "Flashback", 14, function(on)
+	flashbackEnabled = on
+	if not on then
+		flashbackPending = false
+		flashbackCFrame = nil
+	end
+	saveSettings()
+end, flashbackEnabled)
+
+-- Settings tab
+local keyButton
+keyButton = makeButton(settingsPage, "GUI Key: " .. guiKey.Name, 1, function()
+	waitingForKey = true
+	keyButton.Text = "Press a key..."
+end)
+makeButton(settingsPage, "Rejoin", 2, function()
+	rejoin(nil)
+end)
+local flyToggle = makeToggle(settingsPage, "X Fly / Unfly", 3, function(on)
+	flyKeyEnabled = on
+	if on then
+		notify("X = fly. Space up, LeftCtrl down")
+	else
+		stopFly()
+	end
+	saveSettings()
+end, flyKeyEnabled)
+local noclipToggle = makeToggle(settingsPage, "Noclip", 4, function(on)
+	setNoclip(on)
+	saveSettings()
+end, noclip)
+create("TextLabel", {
+	Size = UDim2.new(1, -6, 0, 24),
+	LayoutOrder = 99,
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamMedium,
+	Text = "Made by bl4ckh0le",
+	TextColor3 = COLORS.muted,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	Parent = settingsPage,
+})
+
+mainTab.Activated:Connect(function()
+	showTab(true)
+end)
+settingsTab.Activated:Connect(function()
+	showTab(false)
+end)
+
+--------------------------------------------------------------------------------
+-- WINDOW CONTROLS
+--------------------------------------------------------------------------------
+local minimized = false
+minimizeButton.Activated:Connect(function()
+	minimized = not minimized
+	minimizeButton.Text = minimized and "+" or "-"
+	tween(window, { Size = UDim2.fromOffset(WIDTH, minimized and HEADER or HEIGHT) })
+end)
+
+closeButton.Activated:Connect(function()
+	gui:Destroy()
+end)
+
+-- closing turns every feature off
+gui.Destroying:Connect(function()
+	stopFly()
+	setNoclip(false)
+	setAntiPush(false)
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+end)
+
+-- dragging (mouse and touch)
+local dragInput, dragStart, windowStart
+connect(header.InputBegan, function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput, dragStart, windowStart = input, input.Position, window.Position
+	end
+end)
+connect(UserInputService.InputChanged, function(input)
+	if dragInput and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
+		local delta = input.Position - dragStart
+		window.Position = UDim2.new(
+			windowStart.X.Scale, windowStart.X.Offset + delta.X,
+			windowStart.Y.Scale, windowStart.Y.Offset + delta.Y
+		)
+	end
+end)
+connect(UserInputService.InputEnded, function(input)
+	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragInput = nil
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- KEYBOARD AND GAME LOOP
+--------------------------------------------------------------------------------
+connect(UserInputService.InputBegan, function(input)
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() then
+		return -- typing in chat
+	end
+	local key = input.KeyCode
+
+	if waitingForKey then
+		waitingForKey = false
+		if key == Enum.KeyCode.X then
+			notify("X is used for fly, pick another key")
+		elseif key ~= Enum.KeyCode.Escape then
+			guiKey = key
+			updateWatermark()
+			saveSettings()
+		end
+		keyButton.Text = "GUI Key: " .. guiKey.Name
+		return
+	end
+
+	if key == guiKey then
+		window.Visible = not window.Visible
+	elseif key == Enum.KeyCode.X and flyKeyEnabled then
+		if flying then
+			stopFly()
+		else
+			startFly()
+		end
+	end
+end)
+
+connect(UserInputService.JumpRequest, function()
+	jumpUntil = os.clock() + 1
+end)
+
+connect(RunService.RenderStepped, updateFly)
+
+connect(RunService.Stepped, function()
+	local character, humanoid, root = getCharacter()
+	if not character then
+		return
+	end
+
+	if noclip then
+		for _, part in ipairs(character:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				noclipped[part] = true
+				part.CanCollide = false
+			end
+		end
+	end
+
+	if antiPush and not busy and not flying then
+		blockPushes(character, humanoid, root)
+	end
+end)
+
+connect(player.CharacterAdded, function(character)
+	stopFly()
+	holdPosition = nil
+	noclipped = {}
+	watchCharacter(character)
+	if antiPush and character:WaitForChild("Humanoid", 10) then
+		setAntiPush(true)
+	end
+	if flashbackPending and flashbackEnabled and flashbackCFrame then
+		local target = flashbackCFrame
+		flashbackPending = false
+		flashbackCFrame = nil
+		task.spawn(function()
+			local root = character:WaitForChild("HumanoidRootPart", 20)
+			local humanoid = character:WaitForChild("Humanoid", 20)
+			if not root or not humanoid then
+				return
+			end
+			local deadline = os.clock() + 5
+			while humanoid.Health <= 0 and os.clock() < deadline do
+				task.wait(0.1)
+			end
+			task.wait(FLASHBACK_DELAY)
+			if character.Parent and root.Parent and humanoid.Health > 0 then
+				disableAntiPushForMovement()
+				place(root, target)
+				notify("Flashback: back to death spot")
+			end
+		end)
+	end
+end)
+
+connect(TeleportService.TeleportInitFailed, function(who, _, message)
+	if who == player then
+		notify("Rejoin failed: " .. tostring(message))
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- START
+--------------------------------------------------------------------------------
+showTab(true)
+gui.Parent = playerGui
+saveSettings()
+
+if antiPush then
+	setAntiPush(true) -- apply the saved toggle and show its warning once
+end
+if player.Character then
+	watchCharacter(player.Character)
+end
+
+-- after Thaw / Rejoin: go back to where you were
+if pendingRestore then
+	task.spawn(function()
+		if not game:IsLoaded() then
+			game.Loaded:Wait()
+		end
+		local character = player.Character or player.CharacterAdded:Wait()
+		local root = character:WaitForChild("HumanoidRootPart", 20)
+		if root then
+			task.wait(1.5) -- let the spawn finish, or it overrides the teleport
+			if root.Parent then
+				disableAntiPushForMovement()
+				place(root, pendingRestore)
+				deleteFile(THAW_FILE)
+				notify("Position restored")
+			end
+		end
+	end)
+end
+
+]==========]
+
+local environment = (typeof(getgenv) == "function" and getgenv()) or _G
+environment.TT2_CORE_SOURCE = CORE_SOURCE
+
+local loader = loadstring or (getfenv and getfenv().loadstring)
+if not loader then
+	return
+end
+return loader(CORE_SOURCE, "TT2_Core")()
