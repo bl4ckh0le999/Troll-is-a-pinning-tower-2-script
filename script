@@ -14,9 +14,14 @@ local TROLL_BUTTON = Vector3.new(-79, 144, -81)
 local BEFORE_TROLL_BUTTON = Vector3.new(-17, 135, -67)
 local PADS_FROM = Vector3.new(-77, 143, -63)
 local PADS_TO = Vector3.new(-77, 143, -15)
-local STAIRS_FROM = Vector3.new(-54, 293, 11)
-local STAIRS_TO = Vector3.new(-70, 285, 12)
-local STAIRS_EXTRA = Vector3.new(-70, 268, 37)
+local STAIRS_PATH = {
+	Vector3.new(-55, 294, 10), -- teleport here first
+	Vector3.new(-69, 286, 13),
+	Vector3.new(-69, 280, 24),
+	Vector3.new(-69, 270, 41),
+	Vector3.new(-43, 255, 40),
+	Vector3.new(-40, 247, 26),
+}
 
 local TOUCH_FRAMES = 0 -- extra physics frames held at each touch point (0 = instant, uses firetouchinterest)
 local TOUCH_SINK = 0.3 -- studs pushed down so your feet really touch the part
@@ -192,7 +197,9 @@ local flying = false
 local flyObjects = {}
 local noclip = savedSettings.noclip == true
 local noclipped = {}
-local antiPush = savedSettings.antiPush == true
+local antiPush = savedSettings.antiPush == true -- user's toggle choice (saved)
+local antiPushSuppressed = false -- true only while a teleport is in progress
+local antiPushActive = false -- whether anti-push is currently applied
 local antiPushNoticeShown = false
 local ghosted = {}
 local holdPosition = nil
@@ -205,7 +212,8 @@ local toastContainer -- stacked notification holder (created with the GUI)
 local toastOrder = 0
 local stopFly -- forward declaration, defined in the fly section
 local setAntiPush -- forward declaration, defined in the anti-push section
-local disableAntiPushForMovement -- forward declaration
+local suspendAntiPushForMovement -- forward declaration
+local resumeAntiPushForMovement -- forward declaration
 local antiPushToggle -- forward declaration, created with the GUI
 
 local function saveSettings()
@@ -608,7 +616,7 @@ local function quickTrip(action)
 	if busy or not root then
 		return
 	end
-	disableAntiPushForMovement()
+	suspendAntiPushForMovement()
 	busy = true
 
 	-- With instant touch the whole trip finishes in this frame, so the camera
@@ -634,6 +642,7 @@ local function quickTrip(action)
 		camera.CameraType = cameraType
 	end
 	busy = false
+	resumeAntiPushForMovement()
 
 	if not ok then
 		warn("[TT2] " .. tostring(err))
@@ -683,6 +692,15 @@ local function doSlide(root, rotation, character, from, to, finishPosition, touc
 	end
 end
 
+local function doStairsPath(root, rotation, character, touched)
+	local first = STAIRS_PATH[1]
+	place(root, touchCFrame(first, rotation))
+	fireTouchesAt(first, character, root, touched)
+	for i = 2, #STAIRS_PATH do
+		doSlide(root, rotation, character, STAIRS_PATH[i - 1], STAIRS_PATH[i], nil, touched)
+	end
+end
+
 local function pressTrollButton()
 	quickTrip(function(root, rotation, character)
 		doTrollButtonTouch(root, rotation, character, {})
@@ -696,12 +714,8 @@ local function fadePads()
 end
 
 local function fadeStairs()
-	if not STAIRS_TO then
-		notify("STAIRS_TO is not set. Add it at the top of the script first.")
-		return
-	end
 	quickTrip(function(root, rotation, character)
-		doSlide(root, rotation, character, STAIRS_FROM, STAIRS_TO, STAIRS_EXTRA, {})
+		doStairsPath(root, rotation, character, {})
 	end)
 end
 
@@ -710,7 +724,7 @@ local function triggerAllCycle()
 		local touched = {}
 		doTrollButtonTouch(root, rotation, character, touched)
 		doSlide(root, rotation, character, PADS_FROM, PADS_TO, nil, touched)
-		doSlide(root, rotation, character, STAIRS_FROM, STAIRS_TO, STAIRS_EXTRA, touched)
+		doStairsPath(root, rotation, character, touched)
 	end)
 end
 
@@ -736,21 +750,23 @@ end
 local function teleportToPosition(position)
 	local _, _, root = getCharacter()
 	if root and not busy then
-		disableAntiPushForMovement()
+		suspendAntiPushForMovement()
 		place(root, CFrame.new(position) * root.CFrame.Rotation)
+		resumeAntiPushForMovement()
 	end
 end
 
 local function unjail()
 	local _, _, root = getCharacter()
 	if root and not busy then
-		disableAntiPushForMovement()
+		suspendAntiPushForMovement()
 		place(root, root.CFrame + Vector3.new(0, UNJAIL_HEIGHT, 0))
+		resumeAntiPushForMovement()
 	end
 end
 
 local function rejoin(savedCFrame)
-	disableAntiPushForMovement()
+	suspendAntiPushForMovement()
 	saveSettings()
 	if savedCFrame then
 		saveThawFile(savedCFrame)
@@ -778,6 +794,7 @@ local function rejoin(savedCFrame)
 		end
 	end)
 	if not ok then
+		resumeAntiPushForMovement()
 		notify("Failed to rejoin: " .. tostring(err))
 	end
 end
@@ -867,13 +884,8 @@ local function blockPushes(character, humanoid, root)
 	end
 end
 
-setAntiPush = function(on)
-	antiPush = on
+local function applyAntiPush(on)
 	holdPosition = nil
-
-	if on and flying then
-		stopFly()
-	end
 
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -896,18 +908,41 @@ setAntiPush = function(on)
 		antiPushNoticeShown = true
 		notify(ANTI_PUSH_WARNING)
 	end
+
+	antiPushActive = on
+	if antiPushToggle then
+		antiPushToggle.Set(on, false) -- show whether anti-push is currently active
+	end
 end
 
--- Teleporting and flying glitch while anti-push is active, so turn it off first.
-disableAntiPushForMovement = function()
-	if not antiPush then
+local function refreshAntiPush()
+	-- antiPush is the user's saved choice; flying and teleporting only pause it.
+	applyAntiPush(antiPush and not antiPushSuppressed and not flying)
+end
+
+setAntiPush = function(on)
+	antiPush = on == true
+	if antiPush and flying then
+		stopFly() -- turning anti-push on stops flying first
+	end
+	refreshAntiPush()
+end
+
+-- Pause anti-push only while a teleport happens, then restore it if it was on.
+suspendAntiPushForMovement = function()
+	if not antiPush or antiPushSuppressed then
 		return
 	end
-	setAntiPush(false)
-	if antiPushToggle then
-		antiPushToggle.Set(false, false)
+	antiPushSuppressed = true
+	refreshAntiPush()
+end
+
+resumeAntiPushForMovement = function()
+	if not antiPushSuppressed then
+		return
 	end
-	saveSettings()
+	antiPushSuppressed = false
+	refreshAntiPush()
 end
 
 --------------------------------------------------------------------------------
@@ -930,6 +965,7 @@ stopFly = function()
 		humanoid.PlatformStand = false
 		humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
 	end
+	refreshAntiPush() -- bring anti-push back if the user had it on before flying
 end
 
 local function startFly()
@@ -937,8 +973,8 @@ local function startFly()
 	if flying or not root then
 		return
 	end
-	disableAntiPushForMovement()
 	flying = true
+	refreshAntiPush() -- pause anti-push while flying; stopFly restores it
 
 	local attachment = Instance.new("Attachment")
 	attachment.Name = "TT2_Attachment"
@@ -1484,6 +1520,7 @@ end)
 
 -- closing turns every feature off
 gui.Destroying:Connect(function()
+	antiPushToggle = nil
 	setTriggerAll(false)
 	stopFly()
 	setNoclip(false)
@@ -1573,7 +1610,7 @@ connect(RunService.Stepped, function()
 		end
 	end
 
-	if antiPush and not busy and not flying then
+	if antiPushActive and not busy and not flying then
 		blockPushes(character, humanoid, root)
 	end
 end)
@@ -1602,8 +1639,9 @@ connect(player.CharacterAdded, function(character)
 			end
 			task.wait(FLASHBACK_DELAY)
 			if character.Parent and root.Parent and humanoid.Health > 0 then
-				disableAntiPushForMovement()
+				suspendAntiPushForMovement()
 				place(root, target)
+				resumeAntiPushForMovement()
 				notify("Flashback: returned to your death location.")
 			end
 		end)
@@ -1612,6 +1650,7 @@ end)
 
 connect(TeleportService.TeleportInitFailed, function(who, _, message)
 	if who == player then
+		resumeAntiPushForMovement()
 		notify("Failed to rejoin: " .. tostring(message))
 	end
 end)
@@ -1644,8 +1683,9 @@ if pendingRestore then
 		if root then
 			task.wait(1.5) -- let the spawn finish, or it overrides the teleport
 			if root.Parent then
-				disableAntiPushForMovement()
+				suspendAntiPushForMovement()
 				place(root, pendingRestore)
+				resumeAntiPushForMovement()
 				deleteFile(THAW_FILE)
 				notify("Position restored.")
 			end
