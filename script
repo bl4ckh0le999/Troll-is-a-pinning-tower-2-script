@@ -34,28 +34,35 @@ local TRIGGER_ALL_INTERVAL = 0.25 -- seconds between Trigger All loop cycles
 
 local CREDIT_TEXT = "Press K to show/hide the GUI - Made by bl4ckh0le"
 local ANTI_PUSH_WARNING = "Anti-Slap / Anti-Push is enabled. It turns off automatically when you teleport or fly."
+local WALLHOP_WARNING = "Anti-Slap is turned off while Auto-Wallhop is on"
 
 local WORKSPACE_FOLDER = "TT2"
 local SETTINGS_FILE = WORKSPACE_FOLDER .. "/settings.json"
 local THAW_FILE = WORKSPACE_FOLDER .. "/thaw.json"
+local CORE_CACHE = WORKSPACE_FOLDER .. "/core.lua"
 local AUTOEXEC_FOLDER = "autoexec"
 local AUTOEXEC_FILE = AUTOEXEC_FOLDER .. "/TT2_autoload.lua"
 
-local WIDTH, HEIGHT, HEADER = 360, 448, 52
+local WIDTH, HEIGHT, HEADER = 384, 524, 64
+
+local BTN_PAD_LEFT = 24
+local BTN_PAD_RIGHT = 64
+local TOGGLE_INSET = 13
+local GLOW_PAD = 16
 
 local COLORS = {
-	background = Color3.fromRGB(13, 15, 23),
-	backgroundBottom = Color3.fromRGB(20, 24, 38),
-	panel = Color3.fromRGB(26, 30, 46),
-	panelAlt = Color3.fromRGB(34, 39, 58),
-	hover = Color3.fromRGB(46, 52, 78),
-	accent = Color3.fromRGB(139, 108, 255),
-	accentBlue = Color3.fromRGB(86, 166, 255),
-	text = Color3.fromRGB(244, 246, 252),
-	muted = Color3.fromRGB(148, 156, 178),
-	danger = Color3.fromRGB(255, 92, 119),
-	off = Color3.fromRGB(61, 68, 92),
-	stroke = Color3.fromRGB(62, 70, 102),
+	background = Color3.fromRGB(11, 10, 17),
+	backgroundBottom = Color3.fromRGB(19, 17, 29),
+	panel = Color3.fromRGB(26, 24, 38),
+	panelAlt = Color3.fromRGB(35, 32, 51),
+	hover = Color3.fromRGB(48, 44, 68),
+	accent = Color3.fromRGB(154, 112, 255),
+	accentBlue = Color3.fromRGB(94, 196, 255),
+	text = Color3.fromRGB(246, 245, 252),
+	muted = Color3.fromRGB(152, 148, 174),
+	danger = Color3.fromRGB(255, 96, 132),
+	off = Color3.fromRGB(58, 55, 78),
+	stroke = Color3.fromRGB(255, 255, 255),
 }
 
 --------------------------------------------------------------------------------
@@ -206,10 +213,15 @@ local holdPosition = nil
 local jumpUntil = 0
 local flashbackEnabled = savedSettings.flashback == true
 local triggerAllEnabled = savedSettings.triggerAll == true
+local autoWallhop = savedSettings.autoWallhop == true
+local antiPushBeforeWallhop = savedSettings.wallhopAntiPush == true
+local wallhopNoticeShown = false
+local wallhopRunning = false
 local flashbackCFrame = nil
 local flashbackPending = false
 local toastContainer -- stacked notification holder (created with the GUI)
 local toastOrder = 0
+local notify -- forward declaration, defined with the GUI (used by rejoin and anti-push)
 local stopFly -- forward declaration, defined in the fly section
 local setAntiPush -- forward declaration, defined in the anti-push section
 local suspendAntiPushForMovement -- forward declaration
@@ -228,12 +240,23 @@ local function saveSettings()
 		antiPush = antiPush,
 		flashback = flashbackEnabled,
 		triggerAll = triggerAllEnabled,
+		autoWallhop = autoWallhop,
+		wallhopAntiPush = antiPushBeforeWallhop,
 	}
 	local ok, encoded = pcall(function()
 		return HttpService:JSONEncode(data)
 	end)
 	if ok then
 		writeText(SETTINGS_FILE, encoded)
+	end
+end
+
+-- keep a copy of this script so Rejoin / Thaw can re-run it after a teleport
+do
+	local source = executorEnv.TT2_CORE_SOURCE
+	if type(source) == "string" and #source > 0 then
+		ensureFolder(WORKSPACE_FOLDER)
+		writeText(CORE_CACHE, source)
 	end
 end
 
@@ -257,7 +280,7 @@ end
 --------------------------------------------------------------------------------
 local THAW_MAX_AGE = 300 -- seconds before an old thaw save is ignored
 
-local function saveThawFile(cframe)
+local function saveThawFile(cframe, reArm)
 	if not hasFileAccess then
 		return
 	end
@@ -266,6 +289,7 @@ local function saveThawFile(cframe)
 		return HttpService:JSONEncode({
 			cframe = { cframe:GetComponents() },
 			time = os.time(),
+			reArm = reArm == true,
 		})
 	end)
 	if ok then
@@ -275,32 +299,32 @@ end
 
 local function loadThawFile()
 	if not hasFileAccess then
-		return nil
+		return nil, false
 	end
 	local content = readText(THAW_FILE)
 	if not content or content == "" then
-		return nil
+		return nil, false
 	end
 	local ok, decoded = pcall(function()
 		return HttpService:JSONDecode(content)
 	end)
 	if not ok or type(decoded) ~= "table" then
-		return nil
+		return nil, false
 	end
 	local components = decoded.cframe
 	if type(components) ~= "table" or #components ~= 12 then
-		return nil
+		return nil, false
 	end
 	if type(decoded.time) == "number" and os.time() - decoded.time > THAW_MAX_AGE then
 		deleteFile(THAW_FILE)
-		return nil
+		return nil, false
 	end
-	return components
+	return components, decoded.reArm == true
 end
 
 local function buildWrapper(core)
-	local open = "[" .. string.rep("=", 10) .. "["
-	local close = "]" .. string.rep("=", 10) .. "]"
+	local open = "[" .. string.rep("=", 12) .. "["
+	local close = "]" .. string.rep("=", 12) .. "]"
 	return table.concat({
 		"-- Troll Is A Pinning Tower 2 auto-run wrapper (created automatically for Thaw / Rejoin)",
 		"local CORE_SOURCE = " .. open,
@@ -338,14 +362,26 @@ local function getQueueOnTeleport()
 	return nil
 end
 
-local function installAutoRun()
+local function getCoreSource()
 	local core = executorEnv.TT2_CORE_SOURCE
-	if type(core) ~= "string" or #core == 0 then
-		pcall(function()
-			local genv = (typeof(getgenv) == "function" and getgenv()) or _G
-			core = genv.TT2_CORE_SOURCE
-		end)
+	if type(core) == "string" and #core > 0 then
+		return core
 	end
+	core = readText(CORE_CACHE)
+	if type(core) == "string" and #core > 0 then
+		return core
+	end
+	if type(executorEnv.getsource) == "function" then
+		local ok, source = pcall(executorEnv.getsource)
+		if ok and type(source) == "string" and #source > 0 then
+			return source
+		end
+	end
+	return nil
+end
+
+local function installAutoRun()
+	local core = getCoreSource()
 	if type(core) ~= "string" or #core == 0 then
 		return false, "script source unavailable"
 	end
@@ -391,17 +427,17 @@ do
 			return CFrame.new(table.unpack(arrival.cframe))
 		end)
 		if ok then
-			pendingRestore = restored
+			pendingRestore = { cframe = restored, reArm = arrival.reArmAntiPush == true }
 		end
 	end
 	if not pendingRestore then
-		local components = loadThawFile()
+		local components, reArm = loadThawFile()
 		if components then
 			local ok, restored = pcall(function()
 				return CFrame.new(table.unpack(components))
 			end)
 			if ok then
-				pendingRestore = restored
+				pendingRestore = { cframe = restored, reArm = reArm }
 			end
 		end
 	end
@@ -411,110 +447,6 @@ local function connect(signal, callback)
 	local connection = signal:Connect(callback)
 	table.insert(connections, connection)
 	return connection
-end
-
--- Modern toast notification: fades in, stays for 5 seconds, fades out
-local function notify(message)
-	if not toastContainer or not toastContainer.Parent then
-		return
-	end
-	toastOrder = toastOrder + 1
-
-	local toast = Instance.new("Frame")
-	toast.Name = "Notification"
-	toast.LayoutOrder = toastOrder
-	toast.Size = UDim2.new(1, 0, 0, 0)
-	toast.AutomaticSize = Enum.AutomaticSize.Y
-	toast.BackgroundColor3 = Color3.fromRGB(255, 255, 255) -- white so the gradient colors stay accurate
-	toast.BackgroundTransparency = 1
-	toast.BorderSizePixel = 0
-	toast.Parent = toastContainer
-
-	local toastCorner = Instance.new("UICorner")
-	toastCorner.CornerRadius = UDim.new(0, 16)
-	toastCorner.Parent = toast
-
-	local toastGradient = Instance.new("UIGradient")
-	toastGradient.Color = ColorSequence.new(COLORS.panel, COLORS.panelAlt)
-	toastGradient.Rotation = 0
-	toastGradient.Parent = toast
-
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = COLORS.accent
-	stroke.Transparency = 1
-	stroke.Thickness = 1.2
-	stroke.Parent = toast
-
-	local padding = Instance.new("UIPadding")
-	padding.PaddingTop = UDim.new(0, 11)
-	padding.PaddingBottom = UDim.new(0, 11)
-	padding.Parent = toast
-
-	local icon = Instance.new("Frame")
-	icon.Name = "Icon"
-	icon.Position = UDim2.fromOffset(14, 0)
-	icon.Size = UDim2.fromOffset(24, 24)
-	icon.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-	icon.BackgroundTransparency = 1
-	icon.BorderSizePixel = 0
-	icon.Parent = toast
-
-	local iconCorner = Instance.new("UICorner")
-	iconCorner.CornerRadius = UDim.new(0, 8)
-	iconCorner.Parent = icon
-
-	local iconGradient = Instance.new("UIGradient")
-	iconGradient.Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue)
-	iconGradient.Rotation = 45
-	iconGradient.Parent = icon
-
-	local iconLabel = Instance.new("TextLabel")
-	iconLabel.Size = UDim2.fromScale(1, 1)
-	iconLabel.BackgroundTransparency = 1
-	iconLabel.Font = Enum.Font.GothamBold
-	iconLabel.Text = "!"
-	iconLabel.TextColor3 = COLORS.text
-	iconLabel.TextTransparency = 1
-	iconLabel.TextSize = 13
-	iconLabel.Parent = icon
-
-	local label = Instance.new("TextLabel")
-	label.Position = UDim2.fromOffset(50, 2)
-	label.Size = UDim2.new(1, -66, 0, 0)
-	label.AutomaticSize = Enum.AutomaticSize.Y
-	label.BackgroundTransparency = 1
-	label.Font = Enum.Font.GothamMedium
-	label.Text = message
-	label.TextColor3 = COLORS.text
-	label.TextTransparency = 1
-	label.TextSize = 13
-	label.TextWrapped = true
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.Parent = toast
-
-	local fadeIn = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-	TweenService:Create(toast, fadeIn, { BackgroundTransparency = 0 }):Play()
-	TweenService:Create(stroke, fadeIn, { Transparency = 0.35 }):Play()
-	TweenService:Create(icon, fadeIn, { BackgroundTransparency = 0 }):Play()
-	TweenService:Create(iconLabel, fadeIn, { TextTransparency = 0 }):Play()
-	TweenService:Create(label, fadeIn, { TextTransparency = 0 }):Play()
-
-	task.delay(NOTIFY_LIFETIME, function()
-		if not toast.Parent then
-			return
-		end
-		local fadeOut = TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-		TweenService:Create(toast, fadeOut, { BackgroundTransparency = 1 }):Play()
-		TweenService:Create(stroke, fadeOut, { Transparency = 1 }):Play()
-		TweenService:Create(icon, fadeOut, { BackgroundTransparency = 1 }):Play()
-		TweenService:Create(iconLabel, fadeOut, { TextTransparency = 1 }):Play()
-		TweenService:Create(label, fadeOut, { TextTransparency = 1 }):Play()
-		task.delay(0.35, function()
-			if toast.Parent then
-				toast:Destroy()
-			end
-		end)
-	end)
 end
 
 --------------------------------------------------------------------------------
@@ -540,9 +472,9 @@ local function place(root, cframe)
 end
 
 local function restoreCollisions(parts)
-	for part in pairs(parts) do
+	for part, original in pairs(parts) do
 		if part.Parent then
-			part.CanCollide = true
+			part.CanCollide = original == true
 		end
 	end
 end
@@ -582,7 +514,12 @@ end
 -- around the teleport spot immediately (no physics frame needed).
 local fireTouchInterest = executorEnv.firetouchinterest
 local touchOverlapParams = OverlapParams.new()
-touchOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+local okExclude = pcall(function()
+	touchOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+end)
+if not okExclude then
+	touchOverlapParams.FilterType = Enum.RaycastFilterType.Blacklist
+end
 local TOUCH_BOX = Vector3.new(6, 7, 6)
 
 local function fireTouchesAt(position, character, root, touched)
@@ -765,17 +702,27 @@ local function unjail()
 	end
 end
 
-local function rejoin(savedCFrame)
+local function rejoin(savedCFrame, reArm)
+	if flying then
+		stopFly()
+	end
 	suspendAntiPushForMovement()
+
+	-- anti-slap is dropped for the trip so it can't fight the teleport
+	local wasAntiPush = antiPush
+	if wasAntiPush then
+		setAntiPush(false)
+	end
 	saveSettings()
+
 	if savedCFrame then
-		saveThawFile(savedCFrame)
+		saveThawFile(savedCFrame, wasAntiPush)
 	else
 		deleteFile(THAW_FILE)
 	end
 	local autoOk, autoErr = installAutoRun()
 
-	local data = { tt2 = true, guiKey = guiKey.Name }
+	local data = { tt2 = true, guiKey = guiKey.Name, reArmAntiPush = wasAntiPush }
 	if savedCFrame then
 		data.cframe = { savedCFrame:GetComponents() }
 	end
@@ -785,15 +732,26 @@ local function rejoin(savedCFrame)
 	else
 		notify("Rejoining...")
 	end
+
 	local ok, err = pcall(function()
 		if #Players:GetPlayers() > 1 then
-			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player, "", data)
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player, nil, data)
 		else
 			-- this server shuts down when you leave, so ask for the place instead
 			TeleportService:Teleport(game.PlaceId, player, data)
 		end
 	end)
 	if not ok then
+		-- second attempt straight at the place, in case the instance form was refused
+		ok, err = pcall(function()
+			TeleportService:Teleport(game.PlaceId, player, data)
+		end)
+	end
+	if not ok then
+		if wasAntiPush then
+			setAntiPush(true)
+			saveSettings()
+		end
 		resumeAntiPushForMovement()
 		notify("Failed to rejoin: " .. tostring(err))
 	end
@@ -802,7 +760,7 @@ end
 local function thaw()
 	local _, _, root = getCharacter()
 	if root and not busy then
-		rejoin(root.CFrame)
+		rejoin(root.CFrame, antiPush)
 	end
 end
 
@@ -849,7 +807,9 @@ local function blockPushes(character, humanoid, root)
 		if other ~= player and other.Character then
 			for _, part in ipairs(other.Character:GetDescendants()) do
 				if part:IsA("BasePart") and part.CanCollide then
-					ghosted[part] = true
+					if ghosted[part] == nil then
+						ghosted[part] = true
+					end
 					part.CanCollide = false
 				end
 			end
@@ -1044,6 +1004,636 @@ local function setNoclip(on)
 end
 
 --------------------------------------------------------------------------------
+-- AUTO-WALLHOP
+--------------------------------------------------------------------------------
+local WALLHOP_SOURCE = [====[
+--[[
+	WARNING: Heads up! This script has not been verified by ScriptBlox. Use at your own risk!
+]]
+-- AUTO WALLHOP
+-- Original by @xx4naxx on YT
+-- Remastered by Matthew
+-- + player detection, shiftlock support, truss filter, reliability fixes, angle filter
+
+if getgenv().Wallhop_Cleanup then pcall(getgenv().Wallhop_Cleanup) end
+
+-- Services
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local Workspace        = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+
+local defaults = {
+	wallCheckDistance = 2.5,   -- ray length (studs)
+	jumpCooldown      = 0.3,   -- seconds between hops
+	flickAngle        = 60,    -- degrees
+	flickDuration     = 0.25,  -- duration of hop sequence
+	autoWallHop       = true,
+	requireVertical   = true,
+
+	-- seam detection
+	sampleBand        = 1.2,
+	sampleCount       = 9,
+	seamTolerance     = 0.6,
+	directions        = 8,
+	sweepFactor       = 1.0,   -- widens the seam window by (vertical speed x frame time)
+
+	-- ANGLE FILTER
+	-- angle = where the wall is relative to where you face (0 = facing the wall,
+	-- 180 = back to the wall), counterclockwise from above, 0-360.
+	angleFilter       = true,
+	angleRanges       = { {45, 90}, {135, 225} },  -- degrees, inclusive
+
+	-- hop reliability
+	jumpBackup        = true,  -- if the hop didn't lift you, apply jump speed directly
+
+	-- players
+	noPlayerCollide   = true,  -- other players are not solid to you (client-side only)
+	playerBlock       = false, -- optional: block hops while standing on a player
+	playerBlockRadius = 2.5,
+	playerGrace       = 0.3,
+	chainWindow       = 1.2,   -- player block is ignored this long after a hop
+
+	-- shiftlock
+	shiftlockSupport  = true,
+
+	-- truss
+	climbCooldown     = 0.3,
+
+	debug             = false,
+}
+
+-- optional: set getgenv().Wallhop_Overrides = { ... } before running to change settings
+for k, v in pairs(getgenv().Wallhop_Overrides or {}) do
+	defaults[k] = v
+end
+getgenv().Wallhop_Config = defaults
+
+local player = Players.LocalPlayer
+
+local running = true
+local conns = {}
+local function track(c) conns[#conns + 1] = c return c end
+
+-- States
+local character, humanoid, hrp
+local lastJumpTime = 0
+local lastClimb = 0
+local lastOnPlayer = 0
+local lastDebug = 0
+local lastErr = 0
+local pendingHop = nil
+local rotWarned = false
+local flick = { active = false, t = 0, baseYaw = 0, targetYaw = 0, shiftlock = false,
+	prevAutoRotate = true, prevRotationType = nil }
+
+local function dbg(...)
+	if getgenv().Wallhop_Config.debug and os.clock() - lastDebug > 0.5 then
+		lastDebug = os.clock()
+		print("[Wallhop]", ...)
+	end
+end
+
+local UserGameSettings
+pcall(function() UserGameSettings = UserSettings():GetService("UserGameSettings") end)
+
+local function restoreRotation()
+	if humanoid then
+		pcall(function() humanoid.AutoRotate = flick.prevAutoRotate end)
+	end
+	if UserGameSettings and flick.prevRotationType then
+		pcall(function() UserGameSettings.RotationType = flick.prevRotationType end)
+	end
+end
+
+getgenv().Wallhop_Cleanup = function()
+	running = false
+	if flick.active then restoreRotation() end
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() RunService:UnbindFromRenderStep("WallhopMain") end)
+	pcall(function() RunService:UnbindFromRenderStep("WallhopLast") end)
+end
+
+-- Raycasts
+local rayParams = RaycastParams.new()
+do
+	local ok, ft = pcall(function() return Enum.RaycastFilterType.Exclude end)
+	rayParams.FilterType = ok and ft or Enum.RaycastFilterType.Blacklist
+	rayParams.IgnoreWater = true
+end
+
+local ownRay = RaycastParams.new()
+ownRay.FilterType = Enum.RaycastFilterType.Exclude
+ownRay.IgnoreWater = true
+pcall(function() ownRay.RespectCanCollide = true end)
+
+local ownOverlap = OverlapParams.new()
+ownOverlap.FilterType = Enum.RaycastFilterType.Exclude
+
+-- Precompute horizontal ray directions (full circle)
+local RAY_DIRS = {}
+for i = 0, getgenv().Wallhop_Config.directions - 1 do
+	local a = (i / getgenv().Wallhop_Config.directions) * math.pi * 2
+	RAY_DIRS[i + 1] = Vector3.new(math.cos(a), 0, math.sin(a))
+end
+
+-- Math funcs
+local function normalizeAngle(a) return (a + math.pi) % (2 * math.pi) - math.pi end
+local function getYaw(cf) local l = cf.LookVector return math.atan2(-l.X, -l.Z) end
+local function smoothstep(s) s = math.clamp(s, 0, 1) return s * s * (3 - 2 * s) end
+
+local function setYawAbsolute(yaw)
+	local cf, pos = hrp.CFrame, hrp.CFrame.Position
+	local delta = normalizeAngle(yaw - getYaw(cf))
+	if math.abs(delta) < 1e-4 then return end
+	local lv, av = hrp.AssemblyLinearVelocity, hrp.AssemblyAngularVelocity
+	hrp.CFrame = CFrame.new(pos) * CFrame.Angles(0, delta, 0) * (cf - pos)
+	hrp.AssemblyLinearVelocity  = lv
+	hrp.AssemblyAngularVelocity = av
+end
+
+-- Y lev of char's feet
+local function getFeetY()
+	return hrp.Position.Y - hrp.Size.Y * 0.5 - (humanoid.HipHeight or 0)
+end
+
+-- SHIFTLOCK DETECTION (checks every common way games/cameras do it)
+local function shiftlockOn()
+	if UserGameSettings and UserGameSettings.RotationType == Enum.RotationType.CameraRelative then
+		return true
+	end
+	if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+		return true
+	end
+	local cam = Workspace.CurrentCamera
+	if cam and hrp then
+		local diff = math.abs(normalizeAngle(getYaw(cam.CFrame) - getYaw(hrp.CFrame)))
+		if diff < math.rad(12) and humanoid and not humanoid.AutoRotate then
+			return true
+		end
+	end
+	return false
+end
+
+-- stops the game's shiftlock / auto-rotate from turning the character back
+local function lockRotation()
+	if humanoid then humanoid.AutoRotate = false end
+	if UserGameSettings then
+		local ok = pcall(function()
+			UserGameSettings.RotationType = Enum.RotationType.MovementRelative
+		end)
+		if not ok and not rotWarned then
+			rotWarned = true
+			dbg("could not change RotationType (executor blocked it); relying on CFrame writes only")
+		end
+	end
+end
+
+-- applies the current flick rotation (called at several points every frame)
+local function applyFlick()
+	if flick.active and hrp and humanoid then
+		pcall(function()
+			humanoid.AutoRotate = false
+			setYawAbsolute(flick.targetYaw)
+		end)
+	end
+end
+
+-- ANGLE FILTER: angle (0-360) of the wall direction relative to where the character faces
+local function wallAngleDeg(wallDir)
+	local look = hrp.CFrame.LookVector
+	local f = Vector3.new(look.X, 0, look.Z)
+	if f.Magnitude < 1e-3 then return nil end
+	f = f.Unit
+	local w = Vector3.new(wallDir.X, 0, wallDir.Z).Unit
+	local dot = f:Dot(w)
+	local cross = f.Z * w.X - f.X * w.Z
+	local a = math.deg(math.atan2(cross, dot))
+	return a % 360
+end
+
+local function angleAllowed(wallDir)
+	local cfg = getgenv().Wallhop_Config
+	if not cfg.angleFilter then return true end
+	local a = wallAngleDeg(wallDir)
+	if not a then return false end
+	local eps = 1 -- 1 degree of slack at the range edges
+	for _, r in ipairs(cfg.angleRanges) do
+		if a >= r[1] - eps and a <= r[2] + eps then
+			return true
+		end
+	end
+	return false
+end
+
+-- PLAYER DETECTION
+local function getCharacterModel(inst)
+	local cur = inst
+	while cur and cur ~= Workspace do
+		if cur:IsA("Model") then
+			if cur:FindFirstChildOfClass("Humanoid")
+				or cur:FindFirstChild("HumanoidRootPart")
+				or Players:GetPlayerFromCharacter(cur) then
+				return cur
+			end
+		elseif Players:GetPlayerFromCharacter(cur) then
+			return cur
+		end
+		cur = cur.Parent
+	end
+	return nil
+end
+
+local function isCharacterPart(inst)
+	return getCharacterModel(inst) ~= nil
+end
+
+local function refreshFilter()
+	local list = {}
+	if character then table.insert(list, character) end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player and p.Character then
+			table.insert(list, p.Character)
+		end
+	end
+	rayParams.FilterDescendantsInstances = list
+
+	local own = character and { character } or {}
+	ownRay.FilterDescendantsInstances = own
+	ownOverlap.FilterDescendantsInstances = own
+end
+
+local function hookPlayer(p)
+	track(p.CharacterAdded:Connect(refreshFilter))
+	track(p.CharacterRemoving:Connect(function() task.defer(refreshFilter) end))
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+	if p ~= player then hookPlayer(p) end
+end
+track(Players.PlayerAdded:Connect(hookPlayer))
+
+task.spawn(function()
+	while running do
+		task.wait(2)
+		pcall(refreshFilter)
+	end
+end)
+
+-- Right before each physics step:
+-- 1) other players are never solid to you (only on your screen)
+-- 2) re-apply the flick rotation
+track(RunService.Stepped:Connect(function()
+	local cfg = getgenv().Wallhop_Config
+
+	if cfg.noPlayerCollide then
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= player and p.Character then
+				for _, d in ipairs(p.Character:GetDescendants()) do
+					if d:IsA("BasePart") and d.CanCollide then
+						d.CanCollide = false
+					end
+				end
+			end
+		end
+	end
+
+	applyFlick()
+end))
+
+-- Right after each physics step: re-apply the flick rotation again
+track(RunService.Heartbeat:Connect(applyFlick))
+
+-- optional check: true only when you are standing on / directly above another character
+local function playerNearFeet()
+	local cfg = getgenv().Wallhop_Config
+	local feetY = getFeetY()
+	local pos = hrp.Position
+	local radius = cfg.playerBlockRadius
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player and p.Character then
+			local root = p.Character:FindFirstChild("HumanoidRootPart")
+				or p.Character.PrimaryPart
+				or p.Character:FindFirstChildWhichIsA("BasePart")
+			if root and root.CanCollide then
+				local d = root.Position - pos
+				local flat = Vector3.new(d.X, 0, d.Z).Magnitude
+				local rootY = root.Position.Y
+				if flat <= radius and rootY >= feetY - 4 and rootY <= feetY - 0.5 then
+					return true
+				end
+			end
+		end
+	end
+
+	local center = Vector3.new(pos.X, feetY - 0.5, pos.Z)
+	local parts = Workspace:GetPartBoundsInRadius(center, radius, ownOverlap)
+	for _, part in ipairs(parts) do
+		local top = part.Position.Y + part.Size.Y * 0.5
+		if part.CanCollide and top <= feetY + 0.8 and top >= feetY - 2 and isCharacterPart(part) then
+			return true
+		end
+	end
+
+	local down = Vector3.new(0, -(pos.Y - feetY) - 3, 0)
+	local r = Workspace:Raycast(pos, down, ownRay)
+	if r and isCharacterPart(r.Instance) then
+		return true
+	end
+
+	return false
+end
+
+-- raycast that sees through characters/NPCs to the wall behind them
+local function castRay(origin, dir)
+	local r = Workspace:Raycast(origin, dir, rayParams)
+	if not r or not isCharacterPart(r.Instance) then return r end
+
+	local p = RaycastParams.new()
+	p.FilterType = Enum.RaycastFilterType.Exclude
+	p.IgnoreWater = true
+	local list = table.clone(rayParams.FilterDescendantsInstances)
+
+	for _ = 1, 4 do
+		table.insert(list, getCharacterModel(r.Instance) or r.Instance)
+		p.FilterDescendantsInstances = list
+		r = Workspace:Raycast(origin, dir, p)
+		if not r or not isCharacterPart(r.Instance) then return r end
+	end
+	return nil
+end
+
+--[[
+SEAM DETECTION:
+
+For each horizontal direction, sample the wall at several
+Y heights around the legs. A seam is detected when two
+ADJACENT samples (with no gap between them) hit DIFFERENT
+parts, and the seam is within tolerance of the feet.
+The tolerance grows with vertical speed so fast jumps can't skip a seam.
+Directions outside the allowed angle ranges are skipped.
+]]
+local function isWallHit(result)
+	if not result or not result.Instance or not result.Instance.CanCollide then
+		return false
+	end
+	-- TRUSS FILTER
+	if result.Instance:IsA("TrussPart") then
+		return false
+	end
+	if isCharacterPart(result.Instance) then
+		return false
+	end
+	if getgenv().Wallhop_Config.requireVertical and math.abs(result.Normal.Y) >= 0.35 then
+		return false
+	end
+	return true
+end
+
+local function findSeam(tolerance)
+	local cfg = getgenv().Wallhop_Config
+	local origin = hrp.Position
+	local feetY  = getFeetY()
+
+	local halfBand = math.max(cfg.sampleBand, tolerance + 0.4)
+	local n        = cfg.sampleCount
+	local step     = (halfBand * 2) / (n - 1)
+
+	for _, dir in ipairs(RAY_DIRS) do
+		if angleAllowed(dir) then
+			local prevPart, prevY = nil, nil
+
+			for k = 1, n do
+				local y = feetY - halfBand + step * (k - 1)
+				local o = Vector3.new(origin.X, y, origin.Z)
+				local r = castRay(o, dir * cfg.wallCheckDistance)
+
+				if isWallHit(r) then
+					local part = r.Instance
+
+					if prevPart and part ~= prevPart then
+						local seamY = (prevY + y) * 0.5
+						if math.abs(seamY - feetY) <= tolerance then
+							return true, dir
+						end
+					end
+
+					prevPart = part
+					prevY    = y
+				else
+					prevPart, prevY = nil, nil
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+-- Frames
+local function startFlick()
+	if flick.active then return end
+	local cfg = getgenv().Wallhop_Config
+	flick.shiftlock        = cfg.shiftlockSupport and shiftlockOn()
+	flick.t                = 0
+	flick.baseYaw          = getYaw(hrp.CFrame)
+	flick.targetYaw        = flick.baseYaw
+	flick.prevAutoRotate   = humanoid.AutoRotate
+	flick.prevRotationType = UserGameSettings and UserGameSettings.RotationType or nil
+	flick.active           = true
+	lockRotation()
+end
+
+local function updateFlick(dt)
+	if not flick.active then return end
+	local cfg = getgenv().Wallhop_Config
+
+	flick.t = flick.t + dt
+	local a = math.clamp(flick.t / cfg.flickDuration, 0, 1)
+	local angle = math.rad(cfg.flickAngle)
+
+	local offset
+	if a < 1/3 then
+		offset = -angle * smoothstep(a * 3)
+	elseif a < 2/3 then
+		offset = -angle + (2 * angle) * smoothstep((a - 1/3) * 3)
+	else
+		offset = angle - angle * smoothstep((a - 2/3) * 3)
+	end
+
+	-- under shiftlock the turn is relative to the camera, otherwise to where you faced
+	local base = flick.baseYaw
+	if flick.shiftlock then
+		base = getYaw(Workspace.CurrentCamera.CFrame)
+	end
+
+	lockRotation()
+	flick.targetYaw = base + offset
+	setYawAbsolute(flick.targetYaw)
+
+	if a >= 1 then
+		flick.targetYaw = base
+		setYawAbsolute(base)
+		flick.active = false
+		restoreRotation()
+	end
+end
+
+-- the actual jump (resets the state first so it works mid-jump too)
+local function doJump()
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Jumping then
+		humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+	end
+	humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+
+	if getgenv().Wallhop_Config.jumpBackup then
+		local power = humanoid.UseJumpPower and humanoid.JumpPower
+			or math.sqrt(2 * Workspace.Gravity * humanoid.JumpHeight)
+		if not power or power <= 0 then power = 50 end
+		pendingHop = { t = os.clock(), power = power }
+	end
+end
+
+local function checkPendingHop()
+	if not pendingHop then return end
+	if os.clock() - pendingHop.t < 0.05 then return end
+
+	local v = hrp.AssemblyLinearVelocity
+	if v.Y < pendingHop.power * 0.6 then
+		hrp.AssemblyLinearVelocity = Vector3.new(v.X, pendingHop.power, v.Z)
+		dbg("backup jump applied")
+	end
+	pendingHop = nil
+end
+
+-- Char binder
+local function onCharacter(char)
+	if flick.active then
+		flick.active = false
+		restoreRotation()
+	end
+	character = char
+	humanoid  = char:WaitForChild("Humanoid")
+	hrp       = char:WaitForChild("HumanoidRootPart")
+
+	refreshFilter()
+
+	pendingHop = nil
+	lastJumpTime = 0
+	lastClimb = 0
+	lastOnPlayer = 0
+end
+
+track(player.CharacterAdded:Connect(onCharacter))
+if player.Character then task.spawn(onCharacter, player.Character) end
+
+-- Main Loop (runs just after the camera)
+local function step(dt)
+	if not hrp or not humanoid or humanoid.Health <= 0 then return end
+	local cfg = getgenv().Wallhop_Config
+
+	updateFlick(dt)
+	checkPendingHop()
+
+	if not cfg.autoWallHop then return end
+	if flick.active then return end
+	if os.clock() - lastJumpTime < cfg.jumpCooldown then return end
+
+	-- optional player block (never during a wallhop chain)
+	if cfg.playerBlock and os.clock() - lastJumpTime > cfg.chainWindow then
+		if playerNearFeet() then
+			lastOnPlayer = os.clock()
+		end
+		if os.clock() - lastOnPlayer < cfg.playerGrace then
+			dbg("skipped: standing on a player")
+			return
+		end
+	end
+
+	-- dont want to hop when yr on the ground do you?
+	if humanoid.FloorMaterial ~= Enum.Material.Air then return end
+
+	-- Anti-laddr + swim (TRUSS FILTER: also wait a moment after climbing)
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Climbing then
+		lastClimb = os.clock()
+		dbg("skipped: climbing")
+		return
+	end
+	if state == Enum.HumanoidStateType.Swimming then return end
+	if os.clock() - lastClimb < cfg.climbCooldown then
+		dbg("skipped: just stopped climbing")
+		return
+	end
+
+	-- seam window grows with vertical speed so a fast jump can't skip over a seam
+	local vy = math.abs(hrp.AssemblyLinearVelocity.Y)
+	local tolerance = cfg.seamTolerance + vy * dt * cfg.sweepFactor
+
+	--hop on intersections (only at allowed angles)
+	local found, dir = findSeam(tolerance)
+	if not found then return end
+
+	dbg("HOP at angle " .. string.format("%.0f", wallAngleDeg(dir) or -1)
+		.. (shiftlockOn() and " (shiftlock)" or ""))
+	lastJumpTime = os.clock()
+	startFlick()
+	doJump()
+end
+
+pcall(function() RunService:UnbindFromRenderStep("WallhopMain") end)
+RunService:BindToRenderStep("WallhopMain", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	local ok, err = pcall(step, dt)
+	if not ok and os.clock() - lastErr > 2 then
+		lastErr = os.clock()
+		warn("[Wallhop] error:", err)
+	end
+end)
+
+-- FINAL write: runs after every other render-step script (shiftlock, game scripts, camera)
+pcall(function() RunService:UnbindFromRenderStep("WallhopLast") end)
+RunService:BindToRenderStep("WallhopLast", Enum.RenderPriority.Last.Value, function()
+	if flick.active and hrp then
+		local diff = math.deg(math.abs(normalizeAngle(getYaw(hrp.CFrame) - flick.targetYaw)))
+		if diff > 5 then
+			dbg(string.format("something rotated the character %.0f deg away from the flick target", diff))
+		end
+		applyFlick()
+	end
+end)
+]====]
+
+local function wallhopCleanup()
+	local genv = (typeof(getgenv) == "function" and getgenv()) or _G
+	local cleanup = genv.Wallhop_Cleanup
+	if type(cleanup) == "function" then
+		pcall(cleanup)
+	end
+	genv.Wallhop_Cleanup = nil
+	wallhopRunning = false
+end
+
+local function runWallhop()
+	local genv = (typeof(getgenv) == "function" and getgenv()) or _G
+	local loader = loadstring or genv.loadstring
+	if type(loader) ~= "function" then
+		return false, "loadstring unavailable"
+	end
+	local chunk, err = loader(WALLHOP_SOURCE, "TT2_AutoWallhop")
+	if not chunk then
+		return false, tostring(err)
+	end
+	local ok, err2 = pcall(chunk)
+	if not ok then
+		return false, tostring(err2)
+	end
+	wallhopRunning = true
+	return true
+end
+
+--------------------------------------------------------------------------------
 -- GUI BUILDING BLOCKS
 --------------------------------------------------------------------------------
 local function create(className, properties, children)
@@ -1061,8 +1651,43 @@ local function corner(radius)
 	return create("UICorner", { CornerRadius = UDim.new(0, radius) })
 end
 
-local function tween(object, goal)
-	TweenService:Create(object, TweenInfo.new(0.18, Enum.EasingStyle.Quad), goal):Play()
+local function stroke(transparency, thickness)
+	return create("UIStroke", {
+		Color = COLORS.stroke,
+		Transparency = transparency,
+		Thickness = thickness or 1,
+	})
+end
+
+local function accentStroke(transparency, thickness)
+	return create("UIStroke", {
+		Color = COLORS.stroke,
+		Transparency = transparency,
+		Thickness = thickness or 1,
+	}, {
+		create("UIGradient", {
+			Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
+			Rotation = 45,
+		}),
+	})
+end
+
+local function gradient(from, to, rotation)
+	return create("UIGradient", {
+		Color = ColorSequence.new(from, to),
+		Rotation = rotation or 0,
+	})
+end
+
+local function tween(object, goal, duration, style, direction)
+	local info = TweenInfo.new(
+		duration or 0.18,
+		style or Enum.EasingStyle.Quad,
+		direction or Enum.EasingDirection.Out
+	)
+	local animation = TweenService:Create(object, info, goal)
+	animation:Play()
+	return animation
 end
 
 local gui = create("ScreenGui", {
@@ -1070,24 +1695,139 @@ local gui = create("ScreenGui", {
 	ResetOnSpawn = false,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 	DisplayOrder = 100,
+	IgnoreGuiInset = true,
 })
 
-local window = create("Frame", {
+--------------------------------------------------------------------------------
+-- HALO
+--------------------------------------------------------------------------------
+local glowLayers = {
+	{ thickness = 24, transparency = 0.95 },
+	{ thickness = 13, transparency = 0.9 },
+	{ thickness = 5, transparency = 0.72 },
+}
+local glow = create("Frame", {
+	Name = "Glow",
+	Position = UDim2.new(0.5, 0, 0.08, 18 - GLOW_PAD),
+	Size = UDim2.fromOffset(WIDTH + GLOW_PAD * 2, HEIGHT + GLOW_PAD * 2),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ZIndex = 0,
+	Parent = gui,
+}, { corner(32) })
+
+local glowStrokes = {}
+for _, layer in ipairs(glowLayers) do
+	local glowStroke = create("UIStroke", {
+		Color = Color3.fromRGB(255, 255, 255),
+		Thickness = layer.thickness,
+		Transparency = 1,
+		Parent = glow,
+	}, { gradient(COLORS.accent, COLORS.accentBlue, 45) })
+	table.insert(glowStrokes, glowStroke)
+end
+
+local function setGlow(on, duration)
+	for index, glowStroke in ipairs(glowStrokes) do
+		tween(glowStroke, {
+			Transparency = on and glowLayers[index].transparency or 1,
+		}, duration or 0.3)
+	end
+end
+
+local window = create("CanvasGroup", {
 	Name = "Window",
 	AnchorPoint = Vector2.new(0.5, 0),
-	Position = UDim2.new(0.5, 0, 0.08, 0),
+	Position = UDim2.new(0.5, 0, 0.08, 18),
 	Size = UDim2.fromOffset(WIDTH, HEIGHT),
-	BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
+	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 	ClipsDescendants = true,
 	Active = true,
+	GroupTransparency = 1,
+	ZIndex = 2,
 	Parent = gui,
 }, {
-	corner(16),
-	create("UIStroke", { Color = COLORS.stroke, Transparency = 0.15, Thickness = 1.2 }),
+	corner(20),
+	accentStroke(0.55, 1.2),
+})
+
+-- the halo mirrors the window's own layout values, so no coordinate space is involved
+local function syncGlow()
+	glow.AnchorPoint = window.AnchorPoint
+	glow.Position = UDim2.new(
+		window.Position.X.Scale, window.Position.X.Offset,
+		window.Position.Y.Scale, window.Position.Y.Offset - GLOW_PAD
+	)
+	glow.Size = UDim2.new(
+		window.Size.X.Scale, window.Size.X.Offset + GLOW_PAD * 2,
+		window.Size.Y.Scale, window.Size.Y.Offset + GLOW_PAD * 2
+	)
+end
+connect(RunService.RenderStepped, syncGlow)
+
+-- glass backdrop lives on its own layer so the gradient stays local to it
+create("Frame", {
+	Name = "Backdrop",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+	BackgroundTransparency = 0.14,
+	BorderSizePixel = 0,
+	ZIndex = 0,
+	Parent = window,
+}, {
+	corner(20),
+	gradient(COLORS.background, COLORS.backgroundBottom, 90),
+})
+
+-- soft accent bloom behind the header
+create("Frame", {
+	Name = "Bloom",
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, 40, 0, -70),
+	Size = UDim2.fromOffset(260, 200),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ZIndex = 0,
+	Parent = window,
+}, {
+	corner(200),
+	create("UIStroke", { Color = COLORS.accent, Transparency = 0.88, Thickness = 26 }),
+})
+
+create("Frame", {
+	Name = "Bloom2",
+	AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.new(0, -60, 1, 70),
+	Size = UDim2.fromOffset(240, 190),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ZIndex = 0,
+	Parent = window,
+}, {
+	corner(200),
+	create("UIStroke", { Color = COLORS.accentBlue, Transparency = 0.92, Thickness = 22 }),
+})
+
+-- thin highlight along the top edge
+create("Frame", {
+	Name = "Sheen",
+	Position = UDim2.new(0, 18, 0, 0),
+	Size = UDim2.new(1, -36, 0, 1),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+	BackgroundTransparency = 0.82,
+	BorderSizePixel = 0,
+	ZIndex = 1,
+	Parent = window,
+}, {
 	create("UIGradient", {
-		Color = ColorSequence.new(COLORS.background, COLORS.backgroundBottom),
-		Rotation = 90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.5, 0),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
 	}),
 })
 
@@ -1095,29 +1835,43 @@ local window = create("Frame", {
 local watermark = create("Frame", {
 	Name = "Watermark",
 	AnchorPoint = Vector2.new(1, 1),
-	Position = UDim2.new(1, -10, 1, -10),
+	Position = UDim2.new(1, -14, 1, -14),
 	Size = UDim2.new(0, 0, 0, 30),
 	AutomaticSize = Enum.AutomaticSize.X,
 	BackgroundColor3 = COLORS.panel,
-	BackgroundTransparency = 0.08,
+	BackgroundTransparency = 0.25,
 	BorderSizePixel = 0,
 	ZIndex = 5,
 	Parent = gui,
 }, {
 	corner(15),
-	create("UIStroke", { Color = COLORS.stroke, Transparency = 0.25 }),
+	stroke(0.7),
 	create("UIPadding", {
-		PaddingLeft = UDim.new(0, 14),
+		PaddingLeft = UDim.new(0, 13),
 		PaddingRight = UDim.new(0, 14),
 	}),
 })
+
+create("Frame", {
+	AnchorPoint = Vector2.new(0, 0.5),
+	Position = UDim2.new(0, 0, 0.5, 0),
+	Size = UDim2.fromOffset(6, 6),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+	BorderSizePixel = 0,
+	Parent = watermark,
+}, {
+	corner(3),
+	gradient(COLORS.accent, COLORS.accentBlue, 45),
+})
+
 local watermarkLabel = create("TextLabel", {
+	Position = UDim2.fromOffset(11, 0),
 	Size = UDim2.new(0, 0, 1, 0),
 	AutomaticSize = Enum.AutomaticSize.X,
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamMedium,
 	Text = CREDIT_TEXT,
-	TextColor3 = COLORS.text,
+	TextColor3 = COLORS.muted,
 	TextSize = 12,
 	TextXAlignment = Enum.TextXAlignment.Center,
 	Parent = watermark,
@@ -1130,10 +1884,19 @@ updateWatermark()
 
 -- shrink the window on small (phone) screens
 local uiScale = create("UIScale", { Parent = window })
+local targetScale = 1
+local introDone = false
+
 local function fitScreen()
-	-- the screen size can read as tiny just after joining, hence the lower limit
-	local height = workspace.CurrentCamera.ViewportSize.Y
-	uiScale.Scale = math.max(0.65, math.min(1, height / 500))
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	local viewport = camera.ViewportSize
+	targetScale = math.clamp(math.min(viewport.Y / 580, viewport.X / 450), 0.55, 1)
+	if introDone then
+		uiScale.Scale = targetScale
+	end
 end
 fitScreen()
 connect(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), fitScreen)
@@ -1142,35 +1905,46 @@ local header = create("Frame", {
 	Size = UDim2.new(1, 0, 0, HEADER),
 	BackgroundTransparency = 1,
 	Active = true,
+	ZIndex = 2,
 	Parent = window,
 })
 
 local headerIcon = create("Frame", {
-	Position = UDim2.fromOffset(14, 11),
-	Size = UDim2.fromOffset(30, 30),
-	BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
+	Position = UDim2.fromOffset(16, 16),
+	Size = UDim2.fromOffset(32, 32),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 	BorderSizePixel = 0,
 	Parent = header,
 }, {
-	corner(9),
-	create("UIGradient", {
-		Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
-		Rotation = 45,
-	}),
+	corner(10),
+	gradient(COLORS.accent, COLORS.accentBlue, 45),
+	stroke(0.6),
 })
+
 create("TextLabel", {
 	Size = UDim2.fromScale(1, 1),
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamBold,
 	Text = "T",
 	TextColor3 = COLORS.text,
-	TextSize = 15,
+	TextSize = 16,
 	Parent = headerIcon,
 })
 
+-- slow shimmer on the icon
+task.spawn(function()
+	while gui.Parent do
+		local shimmer = headerIcon:FindFirstChildOfClass("UIGradient")
+		if shimmer then
+			shimmer.Rotation = (shimmer.Rotation + 1.2) % 360
+		end
+		task.wait(0.03)
+	end
+end)
+
 create("TextLabel", {
-	Position = UDim2.fromOffset(52, 8),
-	Size = UDim2.new(1, -150, 0, 20),
+	Position = UDim2.fromOffset(58, 14),
+	Size = UDim2.new(1, -160, 0, 20),
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamBold,
 	Text = TITLE,
@@ -1178,15 +1952,21 @@ create("TextLabel", {
 	TextSize = 15,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Parent = header,
+}, {
+	create("UIGradient", {
+		Color = ColorSequence.new(COLORS.text, Color3.fromRGB(196, 182, 255)),
+		Rotation = 0,
+	}),
 })
+
 create("TextLabel", {
-	Position = UDim2.fromOffset(52, 27),
-	Size = UDim2.new(1, -150, 0, 16),
+	Position = UDim2.fromOffset(58, 33),
+	Size = UDim2.new(1, -160, 0, 16),
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamMedium,
-	Text = "Control Panel",
+	Text = "C O N T R O L   P A N E L",
 	TextColor3 = COLORS.muted,
-	TextSize = 11,
+	TextSize = 10,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Parent = header,
 })
@@ -1197,6 +1977,7 @@ local function windowButton(text, offset, isDanger)
 		Position = UDim2.new(1, offset, 0.5, 0),
 		Size = UDim2.fromOffset(30, 30),
 		BackgroundColor3 = COLORS.panel,
+		BackgroundTransparency = 0.3,
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
 		Font = Enum.Font.GothamBold,
@@ -1205,44 +1986,59 @@ local function windowButton(text, offset, isDanger)
 		TextSize = 14,
 		Parent = header,
 	}, {
-		corner(9),
-		create("UIStroke", { Color = COLORS.stroke, Transparency = 0.35 }),
+		corner(10),
+		stroke(0.6),
+		create("UIScale", { Name = "Hover", Scale = 1 }),
 	})
+	local hover = button:FindFirstChild("Hover")
+	local outline = button:FindFirstChildOfClass("UIStroke")
+
 	button.MouseEnter:Connect(function()
-		tween(button, { BackgroundColor3 = isDanger and COLORS.danger or COLORS.hover, TextColor3 = isDanger and COLORS.text or COLORS.text })
+		tween(button, { BackgroundColor3 = isDanger and COLORS.danger or COLORS.hover, BackgroundTransparency = 0.15 })
+		tween(button, { TextColor3 = COLORS.text })
+		tween(hover, { Scale = 1.08 }, 0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+		if outline then
+			tween(outline, { Transparency = 0.25, Color = isDanger and COLORS.danger or COLORS.accent })
+		end
 	end)
 	button.MouseLeave:Connect(function()
-		tween(button, { BackgroundColor3 = COLORS.panel, TextColor3 = isDanger and COLORS.danger or COLORS.muted })
+		tween(button, { BackgroundColor3 = COLORS.panel, BackgroundTransparency = 0.3 })
+		tween(button, { TextColor3 = isDanger and COLORS.danger or COLORS.muted })
+		tween(hover, { Scale = 1 })
+		if outline then
+			tween(outline, { Transparency = 0.6, Color = COLORS.stroke })
+		end
 	end)
 	return button
 end
 
-local minimizeButton = windowButton("-", -48, false)
-local closeButton = windowButton("X", -12, true)
+local minimizeButton = windowButton("-", -52, false)
+local closeButton = windowButton("X", -14, true)
 
 local tabBar = create("Frame", {
-	Position = UDim2.fromOffset(12, HEADER),
-	Size = UDim2.new(1, -24, 0, 36),
+	Position = UDim2.fromOffset(14, HEADER),
+	Size = UDim2.new(1, -28, 0, 38),
 	BackgroundColor3 = COLORS.panel,
+	BackgroundTransparency = 0.4,
 	BorderSizePixel = 0,
+	ZIndex = 2,
 	Parent = window,
 }, {
 	corner(12),
-	create("UIStroke", { Color = COLORS.stroke, Transparency = 0.35 }),
+	stroke(0.7),
 })
 
 local indicator = create("Frame", {
-	Position = UDim2.new(0, 3, 0, 4),
-	Size = UDim2.new(0.5, -6, 1, -8),
-	BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
+	Position = UDim2.new(0, 4, 0, 4),
+	Size = UDim2.new(0.5, -8, 1, -8),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 	BorderSizePixel = 0,
+	ZIndex = 1,
 	Parent = tabBar,
 }, {
 	corner(9),
-	create("UIGradient", {
-		Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
-		Rotation = 0,
-	}),
+	gradient(COLORS.accent, COLORS.accentBlue, 0),
+	stroke(0.75, 1),
 })
 
 local function tabButton(text, xScale)
@@ -1261,32 +2057,35 @@ end
 
 local function makePage()
 	return create("ScrollingFrame", {
-		Position = UDim2.fromOffset(12, HEADER + 46),
-		Size = UDim2.new(1, -24, 0, HEIGHT - HEADER - 46 - 12),
+		Position = UDim2.fromOffset(14, HEADER + 48),
+		Size = UDim2.new(1, -28, 0, HEIGHT - HEADER - 48 - 16),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
-		ScrollBarThickness = 4,
+		ScrollBarThickness = 3,
 		ScrollBarImageColor3 = COLORS.stroke,
+		ScrollBarImageTransparency = 0.6,
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ZIndex = 2,
 		Parent = window,
 	}, {
-		create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }),
+		create("UIListLayout", { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder }),
+		create("UIPadding", { PaddingBottom = UDim.new(0, 6) }),
 	})
 end
 
 toastContainer = create("Frame", {
 	Name = "Notifications",
 	AnchorPoint = Vector2.new(0.5, 1),
-	Position = UDim2.new(0.5, 0, 1, -40),
-	Size = UDim2.fromOffset(WIDTH, 0),
+	Position = UDim2.new(0.5, 0, 1, -52),
+	Size = UDim2.fromOffset(340, 0),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundTransparency = 1,
-	ZIndex = 4,
+	ZIndex = 6,
 	Parent = gui,
 }, {
 	create("UIListLayout", {
-		Padding = UDim.new(0, 6),
+		Padding = UDim.new(0, 7),
 		SortOrder = Enum.SortOrder.LayoutOrder,
 		HorizontalAlignment = Enum.HorizontalAlignment.Center,
 	}),
@@ -1296,45 +2095,251 @@ local mainTab = tabButton("Main", 0)
 local settingsTab = tabButton("Settings", 0.5)
 local mainPage = makePage()
 local settingsPage = makePage()
+local activeTabIsMain = true
 
 local function showTab(isMain)
-	mainPage.Visible = isMain
-	settingsPage.Visible = not isMain
+	activeTabIsMain = isMain
+	local incoming = isMain and mainPage or settingsPage
+	local outgoing = isMain and settingsPage or mainPage
+	outgoing.Visible = false
+	incoming.Visible = true
+	incoming.Position = UDim2.fromOffset(14 + (isMain and -16 or 16), HEADER + 48)
+	tween(incoming, { Position = UDim2.fromOffset(14, HEADER + 48) }, 0.34, Enum.EasingStyle.Quint)
 	mainTab.TextColor3 = isMain and COLORS.text or COLORS.muted
 	settingsTab.TextColor3 = isMain and COLORS.muted or COLORS.text
-	tween(indicator, { Position = isMain and UDim2.new(0, 3, 0, 4) or UDim2.new(0.5, 3, 0, 4) })
+	tween(indicator, {
+		Position = isMain and UDim2.new(0, 4, 0, 4) or UDim2.new(0.5, 4, 0, 4),
+	}, 0.36, Enum.EasingStyle.Quint)
+end
+
+-- modern toast notification: slides in, drains a timer, fades out
+notify = function(message)
+	if not toastContainer or not toastContainer.Parent then
+		return
+	end
+	toastOrder = toastOrder + 1
+
+	local toast = create("CanvasGroup", {
+		Name = "Notification",
+		LayoutOrder = toastOrder,
+		AnchorPoint = Vector2.new(0.5, 1),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		GroupTransparency = 1,
+		Parent = toastContainer,
+	}, {
+		corner(14),
+		stroke(0.6),
+	})
+
+	-- gradient goes on a backdrop child, otherwise it tints the label too
+	create("Frame", {
+		Name = "Backdrop",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BackgroundTransparency = 0.08,
+		BorderSizePixel = 0,
+		ZIndex = 0,
+		Parent = toast,
+	}, {
+		corner(14),
+		gradient(COLORS.panel, COLORS.panelAlt, 90),
+	})
+
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, 12),
+		PaddingBottom = UDim.new(0, 13),
+		PaddingLeft = UDim.new(0, 13),
+		PaddingRight = UDim.new(0, 14),
+		Parent = toast,
+	})
+
+	local pop = create("UIScale", { Parent = toast, Scale = 0.94 })
+
+	-- accent rail
+	create("Frame", {
+		Name = "Rail",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0),
+		Size = UDim2.fromOffset(3, 18),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Parent = toast,
+	}, {
+		corner(2),
+		gradient(COLORS.accent, COLORS.accentBlue, 90),
+	})
+
+	local icon = create("Frame", {
+		Position = UDim2.fromOffset(11, 0),
+		Size = UDim2.fromOffset(22, 22),
+		BackgroundColor3 = COLORS.accent,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Parent = toast,
+	}, { corner(8), stroke(0.65) })
+
+	create("TextLabel", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		Text = "!",
+		TextColor3 = COLORS.text,
+		TextSize = 12,
+		ZIndex = 3,
+		Parent = icon,
+	})
+
+	create("TextLabel", {
+		Position = UDim2.fromOffset(42, 1),
+		Size = UDim2.new(1, -42, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		Text = message,
+		TextColor3 = COLORS.text,
+		TextSize = 13,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 2,
+		Parent = toast,
+	})
+
+	-- drain timer along the bottom edge
+	create("Frame", {
+		Name = "Drain",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.fromScale(1, 0.022),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Parent = toast,
+	}, {
+		create("UIGradient", {
+			Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
+			Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0.35),
+				NumberSequenceKeypoint.new(1, 0.85),
+			}),
+		}),
+	})
+	local drain = toast:FindFirstChild("Drain")
+
+	local dismissed = false
+	local function dismiss()
+		if dismissed or not toast.Parent then
+			return
+		end
+		dismissed = true
+		tween(toast, { GroupTransparency = 1 }, 0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		tween(pop, { Scale = 0.94 }, 0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		task.delay(0.26, function()
+			if toast.Parent then
+				toast:Destroy()
+			end
+		end)
+	end
+
+	toast.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dismiss()
+		end
+	end)
+
+	tween(toast, { GroupTransparency = 0 }, 0.28, Enum.EasingStyle.Quint)
+	tween(pop, { Scale = 1 }, 0.42, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	tween(drain, { Size = UDim2.fromScale(0, 0.022) }, NOTIFY_LIFETIME, Enum.EasingStyle.Linear)
+	task.delay(NOTIFY_LIFETIME, dismiss)
 end
 
 local function makeButton(page, text, order, onClick)
 	local button = create("TextButton", {
-		Size = UDim2.new(1, -6, 0, 42),
+		Size = UDim2.new(1, -4, 0, 44),
 		LayoutOrder = order,
 		BackgroundColor3 = COLORS.panel,
+		BackgroundTransparency = 0.35,
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
+		ClipsDescendants = true,
 		Font = Enum.Font.GothamMedium,
 		Text = text,
 		TextColor3 = COLORS.text,
 		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = page,
 	}, {
-		corner(11),
-		create("UIStroke", { Color = COLORS.stroke, Transparency = 0.35 }),
+		corner(12),
+		stroke(0.7),
+		create("UIPadding", {
+			PaddingLeft = UDim.new(0, BTN_PAD_LEFT),
+			PaddingRight = UDim.new(0, BTN_PAD_RIGHT),
+		}),
+		create("UIScale", { Name = "Hover", Scale = 1 }),
 	})
-	local stroke = button:FindFirstChildOfClass("UIStroke")
+	local hover = button:FindFirstChild("Hover")
+	local outline = button:FindFirstChildOfClass("UIStroke")
+
+	-- accent rail that grows in on hover, flush against the button edge
+	local rail = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, -BTN_PAD_LEFT, 0.5, 0),
+		Size = UDim2.fromOffset(2, 0),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BorderSizePixel = 0,
+		Parent = button,
+	}, {
+		corner(2),
+		gradient(COLORS.accent, COLORS.accentBlue, 90),
+	})
 
 	button.MouseEnter:Connect(function()
-		tween(button, { BackgroundColor3 = COLORS.hover })
-		if stroke then
-			tween(stroke, { Color = COLORS.accent, Transparency = 0.25 })
+		tween(button, { BackgroundColor3 = COLORS.hover, BackgroundTransparency = 0.2 })
+		tween(hover, { Scale = 1.015 }, 0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+		tween(rail, { Size = UDim2.fromOffset(2, 20) }, 0.24, Enum.EasingStyle.Quint)
+		if outline then
+			tween(outline, { Transparency = 0.45, Color = COLORS.accent })
 		end
 	end)
 	button.MouseLeave:Connect(function()
-		tween(button, { BackgroundColor3 = COLORS.panel })
-		if stroke then
-			tween(stroke, { Color = COLORS.stroke, Transparency = 0.35 })
+		tween(button, { BackgroundColor3 = COLORS.panel, BackgroundTransparency = 0.35 })
+		tween(hover, { Scale = 1 })
+		tween(rail, { Size = UDim2.fromOffset(2, 0) }, 0.2)
+		if outline then
+			tween(outline, { Transparency = 0.7, Color = COLORS.stroke })
 		end
 	end)
+
+	-- click ripple
+	button.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1
+			and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		local localX = input.Position.X - button.AbsolutePosition.X - BTN_PAD_LEFT
+		local localY = input.Position.Y - button.AbsolutePosition.Y
+		local ripple = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(localX, localY),
+			Size = UDim2.fromOffset(10, 10),
+			BackgroundColor3 = COLORS.text,
+			BackgroundTransparency = 0.72,
+			BorderSizePixel = 0,
+			Parent = button,
+		}, { corner(200) })
+		local grown = math.max(button.AbsoluteSize.X, 60) * 1.7
+		tween(ripple, { Size = UDim2.fromOffset(grown, grown), BackgroundTransparency = 1 }, 0.5, Enum.EasingStyle.Quint)
+		task.delay(0.52, function()
+			if ripple.Parent then
+				ripple:Destroy()
+			end
+		end)
+	end)
+
 	if onClick then
 		button.Activated:Connect(onClick)
 	end
@@ -1343,35 +2348,49 @@ end
 
 local function makeSection(page, text, order)
 	local headerFrame = create("Frame", {
-		Size = UDim2.new(1, -6, 0, 28),
+		Size = UDim2.new(1, -4, 0, 30),
 		LayoutOrder = order,
 		BackgroundTransparency = 1,
 		Parent = page,
 	})
 	create("Frame", {
 		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 2, 0.5, 0),
-		Size = UDim2.fromOffset(4, 14),
-		BackgroundColor3 = Color3.fromRGB(255, 255, 255), -- white so the gradient colors stay accurate
+		Position = UDim2.new(0, 3, 0.5, 0),
+		Size = UDim2.fromOffset(3, 13),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 		BorderSizePixel = 0,
 		Parent = headerFrame,
 	}, {
 		corner(2),
-		create("UIGradient", {
-			Color = ColorSequence.new(COLORS.accent, COLORS.accentBlue),
-			Rotation = 90,
-		}),
+		gradient(COLORS.accent, COLORS.accentBlue, 90),
 	})
 	create("TextLabel", {
 		Position = UDim2.fromOffset(14, 0),
-		Size = UDim2.new(1, -14, 1, 0),
+		Size = UDim2.new(0, 0, 1, 0),
+		AutomaticSize = Enum.AutomaticSize.X,
 		BackgroundTransparency = 1,
 		Font = Enum.Font.GothamBold,
 		Text = string.upper(text),
 		TextColor3 = COLORS.muted,
-		TextSize = 12,
+		TextSize = 11,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = headerFrame,
+	})
+	create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 16, 0.5, 0),
+		Size = UDim2.new(1, -16, 0, 1),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = headerFrame,
+	}, {
+		create("UIGradient", {
+			Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1),
+				NumberSequenceKeypoint.new(1, 0.9),
+			}),
+		}),
 	})
 	return headerFrame
 end
@@ -1380,33 +2399,42 @@ local function makeToggle(page, text, order, onChange, initialState)
 	local button = makeButton(page, text, order)
 	local track = create("Frame", {
 		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -12, 0.5, 0),
-		Size = UDim2.fromOffset(42, 22),
+		-- UIPadding shifts children, so add the right padding back on
+		Position = UDim2.new(1, BTN_PAD_RIGHT - TOGGLE_INSET, 0.5, 0),
+		Size = UDim2.fromOffset(44, 24),
 		BackgroundColor3 = COLORS.off,
 		BorderSizePixel = 0,
 		Parent = button,
 	}, {
-		corner(11),
-		create("UIStroke", { Color = COLORS.stroke, Transparency = 0.3 }),
+		corner(12),
+		stroke(0.55),
 	})
+	local trackGradient = gradient(COLORS.accent, COLORS.accentBlue, 0)
+	trackGradient.Enabled = false
+	trackGradient.Parent = track
+
 	local knob = create("Frame", {
-		Position = UDim2.fromOffset(2, 2),
+		Position = UDim2.fromOffset(3, 3),
 		Size = UDim2.fromOffset(18, 18),
 		BackgroundColor3 = COLORS.text,
 		BorderSizePixel = 0,
 		Parent = track,
-	}, { corner(9) })
+	}, {
+		corner(9),
+		stroke(0.8),
+	})
 
 	local on = false
 	local function apply(state, fire)
 		on = state == true
-		local targetX = on and 22 or 2
+		local targetX = on and 23 or 3
+		trackGradient.Enabled = on
 		if fire then
 			tween(track, { BackgroundColor3 = on and COLORS.accent or COLORS.off })
-			tween(knob, { Position = UDim2.fromOffset(targetX, 2) })
+			tween(knob, { Position = UDim2.fromOffset(targetX, 3) }, 0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
 		else
 			track.BackgroundColor3 = on and COLORS.accent or COLORS.off
-			knob.Position = UDim2.fromOffset(targetX, 2)
+			knob.Position = UDim2.fromOffset(targetX, 3)
 		end
 		if fire and onChange then
 			onChange(on)
@@ -1428,6 +2456,37 @@ local function makeToggle(page, text, order, onChange, initialState)
 end
 
 --------------------------------------------------------------------------------
+-- AUTO-WALLHOP CONTROL (needs notify and the toggle, so it lives here)
+--------------------------------------------------------------------------------
+local setAutoWallhop = function(on)
+	autoWallhop = on == true
+	if autoWallhop then
+		if antiPush and not antiPushBeforeWallhop then
+			antiPushBeforeWallhop = true
+		end
+		if antiPush then
+			setAntiPush(false)
+		end
+		local ok, err = runWallhop()
+		if not ok then
+			notify("Auto-Wallhop failed: " .. tostring(err))
+		elseif not wallhopNoticeShown then
+			wallhopNoticeShown = true
+			notify(WALLHOP_WARNING)
+		end
+	else
+		wallhopCleanup()
+		if antiPushBeforeWallhop then
+			antiPushBeforeWallhop = false
+			if not antiPush then
+				setAntiPush(true)
+			end
+		end
+	end
+	saveSettings()
+end
+
+--------------------------------------------------------------------------------
 -- BUTTONS
 --------------------------------------------------------------------------------
 -- Main tab: Troll
@@ -1442,6 +2501,9 @@ local triggerAllToggle = makeToggle(mainPage, "Trigger All", 5, function(on)
 	setTriggerAll(on)
 	saveSettings()
 end, triggerAllEnabled)
+local autoWallhopToggle = makeToggle(mainPage, "Auto-Wallhop", 6, function(on)
+	setAutoWallhop(on)
+end, autoWallhop)
 
 -- Main tab: Protection
 makeSection(mainPage, "Protection", 10)
@@ -1461,18 +2523,16 @@ local flashbackToggle = makeToggle(mainPage, "Flashback", 14, function(on)
 end, flashbackEnabled)
 
 -- Settings tab
+makeSection(settingsPage, "Panel", 0)
 local keyButton
 keyButton = makeButton(settingsPage, "GUI Key: " .. guiKey.Name, 1, function()
 	waitingForKey = true
 	keyButton.Text = "Press any key..."
 end)
-makeButton(settingsPage, "Rejoin", 2, function()
-	rejoin(nil)
+makeButton(settingsPage, "Reset Window Position", 2, function()
+	tween(window, { Position = UDim2.new(0.5, 0, 0.08, 0) }, 0.3, Enum.EasingStyle.Quint)
 end)
-makeButton(settingsPage, "Reset Window Position", 3, function()
-	window.Position = UDim2.new(0.5, 0, 0.08, 0)
-end)
-local flyToggle = makeToggle(settingsPage, "Toggle Fly (X)", 4, function(on)
+local flyToggle = makeToggle(settingsPage, "Toggle Fly (X)", 3, function(on)
 	flyKeyEnabled = on
 	if on then
 		notify("Press X to toggle flying. Hold Space to go up and Left Ctrl to go down.")
@@ -1481,18 +2541,31 @@ local flyToggle = makeToggle(settingsPage, "Toggle Fly (X)", 4, function(on)
 	end
 	saveSettings()
 end, flyKeyEnabled)
-local noclipToggle = makeToggle(settingsPage, "Noclip", 5, function(on)
+local noclipToggle = makeToggle(settingsPage, "Noclip", 4, function(on)
 	setNoclip(on)
 	saveSettings()
 end, noclip)
+
+makeSection(settingsPage, "Session", 10)
+makeButton(settingsPage, "Rejoin", 11, function()
+	rejoin(nil)
+end)
+makeButton(settingsPage, "Remove Auto-Run File", 12, function()
+	if fileExists(AUTOEXEC_FILE) then
+		deleteFile(AUTOEXEC_FILE)
+		notify("Auto-run file removed.")
+	else
+		notify("No auto-run file found.")
+	end
+end)
 create("TextLabel", {
-	Size = UDim2.new(1, -6, 0, 24),
+	Size = UDim2.new(1, -4, 0, 26),
 	LayoutOrder = 99,
 	BackgroundTransparency = 1,
 	Font = Enum.Font.GothamMedium,
 	Text = "Made by bl4ckh0le",
 	TextColor3 = COLORS.muted,
-	TextSize = 12,
+	TextSize = 11,
 	TextXAlignment = Enum.TextXAlignment.Center,
 	Parent = settingsPage,
 })
@@ -1507,20 +2580,55 @@ end)
 --------------------------------------------------------------------------------
 -- WINDOW CONTROLS
 --------------------------------------------------------------------------------
+local function setWindowVisible(on)
+	if on then
+		window.Visible = true
+		window.GroupTransparency = 1
+		uiScale.Scale = targetScale * 0.96
+		tween(window, { GroupTransparency = 0 }, 0.22, Enum.EasingStyle.Quad)
+		tween(uiScale, { Scale = targetScale }, 0.36, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+		setGlow(true, 0.3)
+	else
+		tween(window, { GroupTransparency = 1 }, 0.16, Enum.EasingStyle.Quad)
+		tween(uiScale, { Scale = targetScale * 0.96 }, 0.16)
+		setGlow(false, 0.22)
+		task.delay(0.2, function()
+			if window.GroupTransparency > 0.95 then
+				window.Visible = false
+			end
+		end)
+	end
+end
+
 local minimized = false
 minimizeButton.Activated:Connect(function()
 	minimized = not minimized
 	minimizeButton.Text = minimized and "+" or "-"
-	tween(window, { Size = UDim2.fromOffset(WIDTH, minimized and HEADER or HEIGHT) })
+	if minimized then
+		mainPage.Visible = false
+		settingsPage.Visible = false
+		tabBar.Visible = false
+		tween(window, { Size = UDim2.fromOffset(WIDTH, HEADER) }, 0.4, Enum.EasingStyle.Quint)
+	else
+		tabBar.Visible = true
+		showTab(activeTabIsMain)
+		tween(window, { Size = UDim2.fromOffset(WIDTH, HEIGHT) }, 0.42, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	end
 end)
 
 closeButton.Activated:Connect(function()
-	gui:Destroy()
+	tween(window, { GroupTransparency = 1 }, 0.18, Enum.EasingStyle.Quad)
+	tween(uiScale, { Scale = targetScale * 0.93 }, 0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+	setGlow(false, 0.18)
+	task.delay(0.22, function()
+		gui:Destroy()
+	end)
 end)
 
 -- closing turns every feature off
 gui.Destroying:Connect(function()
 	antiPushToggle = nil
+	wallhopCleanup()
 	setTriggerAll(false)
 	stopFly()
 	setNoclip(false)
@@ -1530,20 +2638,28 @@ gui.Destroying:Connect(function()
 	end
 end)
 
--- dragging (mouse and touch)
-local dragInput, dragStart, windowStart
+-- dragging (mouse and touch): pure delta from the grab point, so no coordinate
+-- space is involved and the window stays exactly where the cursor is
+local dragInput, dragStart, windowStart, dragTopLeft
 connect(header.InputBegan, function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1
 		or input.UserInputType == Enum.UserInputType.Touch then
-		dragInput, dragStart, windowStart = input, input.Position, window.Position
+		dragInput, dragStart = input, input.Position
+		windowStart = window.Position
+		dragTopLeft = window.AbsolutePosition
 	end
 end)
 connect(UserInputService.InputChanged, function(input)
 	if dragInput and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
+		local camera = workspace.CurrentCamera
+		local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+		local width = WIDTH * targetScale
 		local delta = input.Position - dragStart
+		local dx = math.clamp(delta.X, 90 - width - dragTopLeft.X, viewport.X - 90 - dragTopLeft.X)
+		local dy = math.clamp(delta.Y, -dragTopLeft.Y, viewport.Y - HEADER * targetScale - dragTopLeft.Y)
 		window.Position = UDim2.new(
-			windowStart.X.Scale, windowStart.X.Offset + delta.X,
-			windowStart.Y.Scale, windowStart.Y.Offset + delta.Y
+			windowStart.X.Scale, windowStart.X.Offset + dx,
+			windowStart.Y.Scale, windowStart.Y.Offset + dy
 		)
 	end
 end)
@@ -1579,7 +2695,7 @@ connect(UserInputService.InputBegan, function(input)
 	end
 
 	if key == guiKey then
-		window.Visible = not window.Visible
+		setWindowVisible(not window.Visible)
 	elseif key == Enum.KeyCode.X and flyKeyEnabled then
 		if flying then
 			stopFly()
@@ -1662,8 +2778,23 @@ showTab(true)
 gui.Parent = playerGui
 saveSettings()
 
+-- intro
+task.defer(function()
+	uiScale.Scale = targetScale * 0.94
+	tween(window, { GroupTransparency = 0 }, 0.38, Enum.EasingStyle.Quint)
+	tween(window, { Position = UDim2.new(0.5, 0, 0.08, 0) }, 0.38, Enum.EasingStyle.Quint)
+	tween(uiScale, { Scale = targetScale }, 0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	setGlow(true, 0.5)
+	task.delay(0.55, function()
+		introDone = true
+	end)
+end)
+
 if antiPush then
 	setAntiPush(true) -- apply the saved toggle and show its warning once
+end
+if autoWallhop then
+	setAutoWallhop(true) -- re-arm the wallhop and its warning
 end
 if triggerAllEnabled then
 	setTriggerAll(true) -- resume the saved Trigger All loop
@@ -1672,7 +2803,7 @@ if player.Character then
 	watchCharacter(player.Character)
 end
 
--- after Thaw / Rejoin: go back to where you were
+-- after Thaw / Rejoin: go back to where you were, then re-arm anti-slap
 if pendingRestore then
 	task.spawn(function()
 		if not game:IsLoaded() then
@@ -1680,15 +2811,27 @@ if pendingRestore then
 		end
 		local character = player.Character or player.CharacterAdded:Wait()
 		local root = character:WaitForChild("HumanoidRootPart", 20)
-		if root then
-			task.wait(1.5) -- let the spawn finish, or it overrides the teleport
-			if root.Parent then
-				suspendAntiPushForMovement()
-				place(root, pendingRestore)
-				resumeAntiPushForMovement()
-				deleteFile(THAW_FILE)
-				notify("Position restored.")
+		local humanoid = character:WaitForChild("Humanoid", 20)
+		if root and humanoid then
+			local deadline = os.clock() + 6
+			while humanoid.Health <= 0 and os.clock() < deadline do
+				task.wait(0.1)
 			end
+			task.wait(2) -- let the spawn finish, or it overrides the teleport
+			for _ = 1, 3 do -- write it a few times so late spawn moves don't win
+				if not root.Parent then
+					break
+				end
+				place(root, pendingRestore.cframe)
+				task.wait(0.12)
+			end
+			deleteFile(THAW_FILE)
+			notify("Position restored.")
+		end
+		if pendingRestore.reArm then
+			setAntiPush(true)
+			saveSettings()
+			notify("Anti-Slap re-enabled.")
 		end
 	end)
 end
